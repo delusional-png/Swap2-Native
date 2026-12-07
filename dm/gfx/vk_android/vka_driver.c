@@ -19,11 +19,13 @@
 #include "vka.h"
 #include <ctype.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #if __has_include("game_profile.h")
 #include "game_profile.h"
 #endif
@@ -142,6 +144,49 @@ static void turnip_env(void) {
     }
     if (o) DLOG("%s", note);
 }
+// Adreno 740 / 750: TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT is one register across every driver on the GPU and must match the system driver (Qualcomm v6xx leaves it off; v7xx+ sets it).
+// Mesa's default may mismatch v7xx+ system drivers (e.g. Adreno 750 Android 15/16 V@07xx/V@08xx), causing SurfaceFlinger composite flicker on overlays/screenshots. Ported from Polar
+// and extended to Adreno750; FD_DEV_FEATURES wins if already set, DM_VK_TU_UBWC_HINT=0 disables.
+static int has_ci(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+static int is_turnip_driver(const char *dir, const char *name) {
+    return !strncmp(name, "vulkan.ad0", 10) || has_ci(name, "turnip") || has_ci(name, "freedreno") || has_ci(name, "purple") || has_ci(dir, "turnip");
+}
+static int adreno_system_version(void) {   // the system driver's version (863 for 512.863), 0 when not found
+    int fd = open("/vendor/lib64/libGLESv2_adreno.so", O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    static char buf[1 << 20]; size_t keep = 0; int v = 0; ssize_t n;
+    while (!v && (n = read(fd, buf + keep, sizeof buf - keep)) > 0) {
+        size_t len = keep + (size_t)n;
+        for (size_t i = 0; i + 7 <= len && !v; i++)
+            if (buf[i] == 'V' && buf[i + 1] == '@' && isdigit((unsigned char)buf[i + 2]) && isdigit((unsigned char)buf[i + 5])) v = atoi(buf + i + 2);
+        keep = len < 8 ? len : 8; memmove(buf, buf + len - keep, keep);
+    }
+    close(fd); return v;
+}
+static void ubwc_hint(void) {
+    if (getenv("FD_DEV_FEATURES") || !VKA_ENV("DM_VK_TU_UBWC_HINT", 1)) {
+        DLOG("Turnip: FD_DEV_FEATURES %s", getenv("FD_DEV_FEATURES") ? "set by the environment, kept" : "left alone (DM_VK_TU_UBWC_HINT=0)");
+        return;
+    }
+    char m[64] = ""; int fd = open("/sys/class/kgsl/kgsl-3d0/gpu_model", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t n = read(fd, m, sizeof m - 1); close(fd); if (n > 0) m[n] = 0; }
+    for (size_t l = strlen(m); l && (m[l - 1] == '\n' || m[l - 1] == '\r' || m[l - 1] == ' '); m[--l] = 0) {}
+    if (strncmp(m, "Adreno740", 9) && strncmp(m, "Adreno750", 9)) {
+        DLOG("Turnip: not an Adreno 740/750 (gpu_model \"%s\"): FD_DEV_FEATURES left alone", m);
+        return;
+    }
+    int v = adreno_system_version();
+    if (!v) { DLOG("Turnip on %s: the system driver's version was not found, FD_DEV_FEATURES left alone", m); return; }
+    setenv("FD_DEV_FEATURES", v >= 700 ? "enable_tp_ubwc_flag_hint=1" : "enable_tp_ubwc_flag_hint=0", 0);
+    DLOG("Turnip on %s, system driver V@%04d: FD_DEV_FEATURES=%s (DM_VK_TU_UBWC_HINT)", m, v, getenv("FD_DEV_FEATURES"));
+}
 // Whether a driver offers a Vulkan 1.1+ GPU here at all: a Turnip built for another Adreno generation loads, but has no physical device on this phone (TOTKRecompAndroid,
 // MIT, Peiikai: android_driver.c driver_has_gpu; a Turnip for the A7xx on an Adreno 830 stopped every start at "no Vulkan device"). Such a driver is left loaded (a driver
 // does not always unload cleanly) and the system's is used, with a [RED] line naming it. DM_VK_DRIVER_PROBE=0 (restart) takes the custom driver as it is
@@ -189,7 +234,7 @@ static void *driver_open(void) {
         if (!dladdr((void *)vka_driver_open, &di) || !di.dli_fname || !(sl = strrchr(di.dli_fname, '/'))) { DRED("DM_VK_DRIVER: cannot tell where libnxhost.so is: the system driver is used"); return NULL; }
         snprintf(hook, sizeof hook, "%.*s/", (int)(sl - di.dli_fname), di.dli_fname);
     }
-    if (custom) turnip_env();   // (before the driver reads them at its first device)
+    if (custom) { turnip_env(); if (is_turnip_driver(dir, name)) ubwc_hint(); }   // (before the driver reads them at its first device)
     void *at = dlopen("libnxadreno.so", RTLD_NOW | RTLD_LOCAL);
     open_libvulkan_fn open_vk = at ? (open_libvulkan_fn)dlsym(at, "adrenotools_open_libvulkan") : NULL;
     if (!open_vk) { DRED("DM_VK_DRIVER: libnxadreno.so not loaded (%s): the system driver is used", dlerror()); return NULL; }
