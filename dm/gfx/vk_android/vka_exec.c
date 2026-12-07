@@ -766,7 +766,7 @@ void vka_exec_hang_report(uint64_t fence) {
 //   - the barrier after the copies is TRANSFER_WRITE → ALL_COMMANDS (vka_transfer_write_barrier, DM_VK_UB_SCOPED);
 //   - updates in a row (with only state records between, ub_state_only) go into one vkCmdCopyBuffer of disjoint regions and one barrier (DM_VK_UB_BATCH, live, default 1):
 //     an overlapping destination, another buffer pair or a full batch flushes first (the last write wins), and every record that may record GPU work flushes before it;
-//   - an update inside an open pass is kept (DM_VK_UB_DEFER, live, default 0 until the phone A/B): its bytes copied into scratch now (the record's memory may be reused),
+//   - an update inside an open pass is kept (DM_VK_UB_KEEP, live, default 1; DM_VK_UB_DEFER=1 forces it, =0 turns it off): its bytes copied into scratch now (the record's memory may be reused),
 //     its copy recorded at the pass end after the pass's barrier (vka_ub_flush_pass from vka_rp_end), and the pass's later draws that bind an overlapping uniform range
 //     read a shadow of the new bytes (vka_draw.c ubo_desc); a draw that reads the range any other way ends the pass first (vka_draw.c ub_hazard).
 // The batch is non-empty only while no pass is open (a kept update stays in g_ub_pending; one that is not ends the pass first), and the kept ones only while one is
@@ -1791,7 +1791,9 @@ static const tex_t *rt_own(const tex_t *t) {
 }
 static void set_rt(p_set_rt *to, const p_set_rt *r) { *to = *r; for (int i = 0; i < 8; i++) to->color[i] = rt_own(r->color[i]); to->depth = rt_own(r->depth); }
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
-    const int ub_batch_on = VKA_ENV("DM_VK_UB_BATCH", 1) != 0, ub_defer_on = VKA_ENV("DM_VK_UB_DEFER", 0) != 0;   // ("Inline uniform updates"; live, read per list)
+    const int ub_defer_env = VKA_ENV("DM_VK_UB_DEFER", -1);   // -1: unset, 0 / 1: off / on (DM_VK_UB_KEEP decides when unset)
+    const int ub_batch_on = VKA_ENV("DM_VK_UB_BATCH", 1) != 0,
+              ub_defer_on = VKA_ENV("DM_VK_UB_DEFER", 0) != 0 || (ub_defer_env < 0 && VKA_ENV("DM_VK_UB_KEEP", 1) != 0);   // ("Inline uniform updates"; live, read per list)
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const void *a = p + 8;
