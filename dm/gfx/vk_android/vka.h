@@ -334,6 +334,7 @@ typedef struct vka_img {
     // Large images (DM_VK_BIGIMG_MB, vka_tex.c "Large images"): draws that bound it for sampling, other textures found over its storage (the first serials)
     uint32_t nsamp, novl; uint64_t ovl[4];
     uint32_t smap_n;         // its entries in the serial map (vka_smap.h, kept by vksm_put / vksm_del_ent): map_del_im's scan stops at the last, count_im reads it
+    uint8_t cold_hinted;     // 1 once MADV_PAGEOUT/MADV_COLD was issued for this image's cold uploaded guest storage; cleared on touch or re-upload
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it
 static inline int vka_img_lv(const vka_img *im, uint32_t *lv) { if (*lv < im->base) return 0; *lv -= im->base; return *lv < im->levels; }

@@ -545,6 +545,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             // The low-RAM keys of the APK's profile, for the same reason (vka_lowram.h: the host applies them only behind its gate and DM_VK_LOW_RAM); env.txt still overrides
             if (prof != null && !prof.lowRamPart.isEmpty()) env.add("DM_VK_LOW_RAM_PART_MB=" + prof.lowRamPart);
             if (prof != null && !prof.lowRamImg.isEmpty()) env.add("DM_VK_LOW_RAM_IMG_MAX_MB=" + prof.lowRamImg);
+            if (prof != null && !prof.lowRamPool.isEmpty()) env.add("DM_VK_LOW_RAM_APP_POOL_MB=" + prof.lowRamPool);
             // The image cache's give-back of the APK's profile (img_park, img_supersede; vka_tex.c), for the same reason; env.txt still overrides
             if (prof != null && !prof.imgPark.isEmpty()) env.add("DM_VK_IMG_PARK=" + prof.imgPark);
             if (prof != null && !prof.imgSupersede.isEmpty()) env.add("DM_VK_IMG_SUPERSEDE=" + (prof.imgSupersede.equals("on") ? "1" : "0"));

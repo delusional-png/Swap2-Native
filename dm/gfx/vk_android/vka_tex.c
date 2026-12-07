@@ -197,6 +197,7 @@ static _Atomic int g_dead_pools;
 uint64_t vka_frame(void);
 static inline void img_touch(vka_img *im) {
     if (!im) return;
+    im->cold_hinted = 0;
     atomic_store_explicit(&im->last_frame, vka_frame(), memory_order_relaxed);
     atomic_store_explicit(&im->last_fence, vka_fence_last() + 1, memory_order_relaxed);
 }
@@ -1022,6 +1023,7 @@ int vka_tex_bc_copy(VkCommandBuffer cb, vka_img *im, const uint8_t *src, size_t 
     return bc_copy(cb, im, src, pitch, bx, rows, nz, lv, ly, px, py, pz, w, h);
 }
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
+    im->cold_hinted = 0;
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
@@ -1031,6 +1033,7 @@ static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   
         if (!im->snap) im->snap = malloc(256); if (im->snap) memcpy(im->snap, t->mem, t->L.size < 256 ? t->L.size : 256); }
 }
 static void upload_fill(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // the same without tracking (ST_FILL)
+    im->cold_hinted = 0;
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);
     if (!c && !im->vpool) c = unmapped_content(t);
     if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over++; } else upload(im, t, cb);
@@ -1606,15 +1609,18 @@ static double fault_some10(uint64_t now) {
     last_n = n; last_ns = now;
     return avg;
 }
-// The profile's low-RAM values: the pack's (game_profile.tsv), or the APK's profile where the launcher passes them (DM_VK_LOW_RAM_PART_MB, DM_VK_LOW_RAM_IMG_MAX_MB:
-// a pack's game_profile.tsv is written once, when it is prepared, so a pack made before the rows has none; GameActivity.java). Read once, with vka_low_ram; a value out of
-// game.py's range keeps the pack's. Still behind the gate (vklr_applies, DM_VK_LOW_RAM), unlike DM_VK_PLACE_PART_MB / DM_VK_IMG_LIMIT_MB
-static int g_lr_part = -1, g_lr_img = -1;
+// The profile's low-RAM values: the pack's (game_profile.tsv), or the APK's profile where the launcher passes them (DM_VK_LOW_RAM_PART_MB, DM_VK_LOW_RAM_IMG_MAX_MB,
+// DM_VK_LOW_RAM_APP_POOL_MB: a pack's game_profile.tsv is written once, when it is prepared, so a pack made before the rows has none; GameActivity.java). Read once, with
+// vka_low_ram; a value out of game.py's range keeps the pack's. Still behind the gate (vklr_applies, DM_VK_LOW_RAM), unlike DM_VK_PLACE_PART_MB / DM_VK_IMG_LIMIT_MB.
+// Hard guard: OoT (0400486024DEC000) never caps reported memory (needs 9216 MiB).
+static int g_lr_part = -1, g_lr_img = -1, g_lr_pool = -1;
+static uint64_t g_img_mem_total;
 static void low_ram_values(void) {
     if (g_lr_part >= 0) return;
-    int p = VKA_ENV("DM_VK_LOW_RAM_PART_MB", -1), i = VKA_ENV("DM_VK_LOW_RAM_IMG_MAX_MB", -1);
+    int p = VKA_ENV("DM_VK_LOW_RAM_PART_MB", -1), i = VKA_ENV("DM_VK_LOW_RAM_IMG_MAX_MB", -1), ap = VKA_ENV("DM_VK_LOW_RAM_APP_POOL_MB", -1);
     g_lr_img = i == 0 || (i >= 512 && i <= 65536) ? i : (int)DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB;
     g_lr_part = p == 0 || (p >= 16 && p <= 65536) ? p : (int)DM_GAME_LOW_RAM_PLACE_PART_MB;
+    g_lr_pool = vklr_is_oot(DM_GAME_ID) ? 0 : (ap == 0 || (ap >= 1024 && ap <= 65536) ? ap : (int)DM_GAME_LOW_RAM_APP_POOL_MB);
 }
 // The profile's low-RAM keys (vka_lowram.h): decided once, from MemTotal, which does not change. One line says whether they apply, for a profile that sets them
 int vka_low_ram(void) {
@@ -1622,21 +1628,23 @@ int vka_low_ram(void) {
     int r = atomic_load(&on);
     if (r >= 0) return r;
     low_ram_values();
-    int has = g_lr_part || g_lr_img, force = VKA_ENV("DM_VK_LOW_RAM", -1);
+    int has = g_lr_part || g_lr_img || g_lr_pool, force = VKA_ENV("DM_VK_LOW_RAM", -1);
     uint64_t total = 0;
-    if (has) {
+    {
         int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) { char b[2048]; ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n > 0) { b[n] = 0; total = meminfo_kb(b, "MemTotal:") << 10; } }
     }
+    if (total && !g_img_mem_total) g_img_mem_total = total;
     r = vklr_applies(has, total, force);
     int exp = -1;
     if (atomic_compare_exchange_strong(&on, &exp, r) && has)
-        VLOG("low-RAM profile keys %s: MemTotal %.0f MiB%s (placed parts from %d MiB, image cache at most %d MiB; DM_VK_LOW_RAM=0 / 1 overrides)", r ? "apply" : "do not apply",
+        VLOG("low-RAM profile keys %s: MemTotal %.0f MiB%s (placed parts from %d MiB, image cache at most %d MiB, app pool report %d MiB; DM_VK_LOW_RAM=0 / 1 overrides)", r ? "apply" : "do not apply",
              total / 1048576.0, force >= 0 ? (force ? ", DM_VK_LOW_RAM=1" : ", DM_VK_LOW_RAM=0") : total && total <= VKLR_MEM_TOTAL_MAX ? ", 12 GiB or less" : ", over 12 GiB",
-             g_lr_part, g_lr_img);
+             g_lr_part, g_lr_img, g_lr_pool);
     return atomic_load(&on);
 }
 int vka_low_ram_place_part_mb(void) { return vka_low_ram() ? g_lr_part : 0; }
+int vka_low_ram_app_pool_mb(void) { return vklr_app_pool_mb(DM_GAME_ID, vka_low_ram(), g_lr_pool); }
 static int low_ram_img_max_mb(void) { return vka_low_ram() ? g_lr_img : 0; }
 static void img_limit_update(uint64_t frame) {
     uint64_t now = img_time_ns();
@@ -1645,8 +1653,10 @@ static void img_limit_update(uint64_t frame) {
     int override = VKA_ENV("DM_VK_IMG_LIMIT_MB", 0);
     vktl_in in = {.img_bytes = g_img_bytes + vka_imem_zbytes() + atomic_load(&g_retired_bytes), .psi_some10 = -1};
     int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { char b[2048]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
-        if (n > 0) { b[n] = 0; in.mem_total = meminfo_kb(b, "MemTotal:") << 10; in.mem_avail = meminfo_kb(b, "MemAvailable:") << 10; } }
+    if (fd >= 0) { char b[4096]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+        if (n > 0) { b[n] = 0; in.mem_total = meminfo_kb(b, "MemTotal:") << 10; in.mem_avail = meminfo_kb(b, "MemAvailable:") << 10;
+            in.swap_total = meminfo_kb(b, "SwapTotal:") << 10; in.swap_free = meminfo_kb(b, "SwapFree:") << 10;
+            if (in.mem_total) g_img_mem_total = in.mem_total; } }
     // (DM_VK_IMG_PSI=0: the RAM and budget rules only.) PSI not readable: the process's major faults stand in for it (fault_some10; DM_VK_IMG_FAULTS=0: no pressure term then)
     int src_faults = 0;
     if (override <= 0 && VKA_ENV("DM_VK_IMG_PSI", 1)) {
@@ -1727,10 +1737,20 @@ static void vka_tex_prune_pressure_locked(void) {
     // for 2 frames), so the 16 MiB growth trigger waits for the next frame; the 1 s trigger stays (a long loading stall in one frame, fences completing meanwhile).
     // DM_VK_PRUNE_DRY=0 (live): every 16 MiB of growth scans again, as before
     const int dry = frame == g_prune_dry && VKA_ENV("DM_VK_PRUNE_DRY", 1);
+    static uint64_t prune_frame, prune_ns; static int g_prune_more;
     if (!frame || (frame == g_prune_frame && (total < g_prune_bytes + 16 * VKTL_MIB || dry) && now - g_prune_ns < 1000000000ull)) return;
     g_prune_frame = frame; g_prune_bytes = total; g_prune_ns = now;
     img_limit_update(frame);
-    if (total <= g_img_lim) return;
+    int def_prune_ms = vklr_default_prune_ms(g_img_mem_total, VKA_ENV("DM_VK_PRUNE_MS", -1));
+    uint64_t budget_ns = def_prune_ms > 0 ? (uint64_t)def_prune_ms * 1000000ull : 0, t_prune = 0;
+    if (!budget_ns) g_prune_more = 0;
+    uint64_t target = vktl_target(g_img_lim);
+    if (!vktl_prune_due(total, g_img_lim, target, g_prune_more)) { g_prune_more = 0; return; }
+    if (budget_ns) {
+        if (prune_frame != frame) { prune_frame = frame; prune_ns = 0; }
+        if (prune_ns >= budget_ns) return;
+        t_prune = img_time_ns();
+    }
     // Churn (vka_texlimit.h vktl_churn): evicted images kept being made again, so none goes until the hold ends, memory pressure reaches the hold mark or RAM runs short
     // (DM_VK_IMG_CHURN=0, live: no hold; nor with DM_VK_IMG_LIMIT_MB, a fixed limit to test against). Dry for the frame, as when nothing could go
     if (vktl_churn_holding(&g_churn, frame, g_img_psi, g_img_short) &&VKA_ENV("DM_VK_IMG_CHURN", 1) && VKA_ENV("DM_VK_IMG_LIMIT_MB", 0) <= 0) { g_prune_dry = frame; return; }
@@ -1764,12 +1784,13 @@ static void vka_tex_prune_pressure_locked(void) {
         if (vktl_evictable_age(frame, last, im->holds, gpu, 0, done < atomic_load(&im->last_fence), sup ? VKTL_KEEP_FRAMES : min_age)) c[nc++] = (prune_ent){im, last, gpu};
     }
     qsort(c, (size_t)nc, sizeof *c, prune_cmp);
-    uint64_t target = vktl_target(g_img_lim), released = 0; int n = 0;
+    uint64_t released = 0; int n = 0, cut = 0;
     // (without eager slots: an image a pool slot names may be read through the pool by a submission in flight that no stamp shows yet, and its slot keeps the view
     // until the next vka_tex_prepare writes the null descriptor there (redirty_ids, slot_write_keep), before any later submission records: it goes once every
     // submission recorded so far is done)
     uint64_t later = eager ? 0 : vka_fence_last() + 1;
     for (int i = 0; i < nc && total - released > target; i++) {
+        if (budget_ns && vktl_budget_spent(budget_ns, i, prune_ns + (img_time_ns() - t_prune))) { cut = 1; break; }
         vka_img *im = c[i].im; uint64_t bytes = im->bytes, at = atomic_load(&im->last_fence);
         // Eligibility above proves its last GPU use completed, with no current-frame commands or external holds.
         // Waiting for an unrelated future submission retains memory throughout loading/compilation stalls.
@@ -1783,14 +1804,20 @@ static void vka_tex_prune_pressure_locked(void) {
         }
         if (img_detach_locked_at(im, at)) { released += bytes; n++; g_gpu_evicted += (uint64_t)gpu; g_sup_ev += (uint64_t)(sup && !gpu); if (key) vktl_recent_put(&g_recent, key, frame); }
     }
+    if (budget_ns) { prune_ns += img_time_ns() - t_prune; g_prune_more = cut; }
     if (n) vktl_churn_evicted(&g_churn, frame, (uint32_t)n);
     g_prune_bytes = g_img_bytes + vka_imem_zbytes() + (with_retired ? atomic_load(&g_retired_bytes) : 0);
-    if (n) VLOG("image cache pruned: %d completed CPU-backed images unused for %llu frames or more detached, %.0f MiB reclaimed from cache; live %.0f MiB, pending %.0f MiB; "
-                "%llu evicted so far, %llu of them made again within %d frames%s; GPU-written %llu, superseded %llu of %llu; parked %d now, %llu in all, %llu taken again",
-                n, (unsigned long long)min_age, released / 1048576.0, g_img_bytes / 1048576.0, atomic_load(&g_retired_bytes) / 1048576.0,
-                (unsigned long long)g_churn.n_ev, (unsigned long long)g_churn.n_re, VKTL_REMAKE_FRAMES, futile ? " (futile: idle age raised)" : "", (unsigned long long)g_gpu_evicted,
-                (unsigned long long)g_sup_ev, (unsigned long long)g_sup_n, g_npark, (unsigned long long)g_park_n, (unsigned long long)g_park_revived);
-    if (g_prune_bytes > g_img_lim) {   // every candidate went and the cache is still over: dry for the rest of this frame (logged when the excess first appears and each 256 MiB more)
+    if (n) {
+        static int was_cut; int quiet = was_cut; was_cut = cut;
+        if (!quiet)
+            VLOG("image cache pruned: %d completed CPU-backed images unused for %llu frames or more detached, %.0f MiB reclaimed from cache; live %.0f MiB, pending %.0f MiB; "
+                 "%llu evicted so far, %llu of them made again within %d frames%s; GPU-written %llu, superseded %llu of %llu; parked %d now, %llu in all, %llu taken again%s",
+                 n, (unsigned long long)min_age, released / 1048576.0, g_img_bytes / 1048576.0, atomic_load(&g_retired_bytes) / 1048576.0,
+                 (unsigned long long)g_churn.n_ev, (unsigned long long)g_churn.n_re, VKTL_REMAKE_FRAMES, futile ? " (futile: idle age raised)" : "", (unsigned long long)g_gpu_evicted,
+                 (unsigned long long)g_sup_ev, (unsigned long long)g_sup_n, g_npark, (unsigned long long)g_park_n, (unsigned long long)g_park_revived,
+                 cut ? "; the frame's budget is spent, the rest in the next frames (DM_VK_PRUNE_MS)" : "");
+    }
+    if (g_prune_bytes > g_img_lim && !cut) {   // every candidate went and the cache is still over: dry for the rest of this frame (logged when the excess first appears and each 256 MiB more)
         g_prune_dry = frame;
         static uint64_t logged; static _Atomic int nl;
         if (g_prune_bytes >= logged + 256 * VKTL_MIB && atomic_fetch_add(&nl, 1) < 16) {
@@ -3075,12 +3102,69 @@ static void read_watch(void) {
     int bad = 0; for (int i = n0; i < n; i++) if (mprotect((void *)g_rwr[i].lo, g_rwr[i].hi - g_rwr[i].lo, PROT_NONE)) bad++;
     VLOG("read watch: %d storages of GPU-written images (%.1f MiB) made inaccessible (%d failed)", n - n0, bytes / 1048576.0, bad);
 }
+#ifndef MADV_COLD
+#define MADV_COLD 20
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+// Ported from Hokkaido HostMemory::HintCold: proactively page out clean guest-side CPU copies of cold uploaded textures to zram, with safe MADV_COLD/noop fallback on older kernels.
+static size_t hint_cold_range(const void *mem, size_t size) {
+    static _Atomic int mode;   // 0: MADV_PAGEOUT, 1: MADV_COLD fallback, -1: unsupported
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0 || !mem || !size) return 0;
+    uintptr_t pg = (uintptr_t)getpagesize();
+    uintptr_t lo = ((uintptr_t)mem + pg - 1) & ~(pg - 1);
+    uintptr_t hi = ((uintptr_t)mem + size) & ~(pg - 1);
+    if (hi <= lo) return 0;
+    size_t len = (size_t)(hi - lo);
+    if (m == 0) {
+        if (!madvise((void *)lo, len, MADV_PAGEOUT)) return len;
+        if (errno == EINVAL || errno == ENOSYS || errno == EPERM) {
+            int exp = 0;
+            if (atomic_compare_exchange_strong(&mode, &exp, 1))
+                VLOG("cold guest memory: MADV_PAGEOUT unsupported (%s), falling back to MADV_COLD", strerror(errno));
+            m = 1;
+        } else return 0;
+    }
+    if (m == 1) {
+        if (!madvise((void *)lo, len, MADV_COLD)) return len;
+        if (errno == EINVAL || errno == ENOSYS || errno == EPERM) {
+            int exp = 1;
+            if (atomic_compare_exchange_strong(&mode, &exp, -1))
+                VLOG("cold guest memory: MADV_COLD unsupported (%s), cold pageout disabled", strerror(errno));
+        }
+    }
+    return 0;
+}
+static void hint_cold_images_locked(uint64_t frame) {
+    size_t pg = (size_t)getpagesize();
+    uint64_t total_bytes = 0; int count = 0;
+    for (int i = 0; i < g_nlive; i++) {
+        vka_img *im = g_live[i];
+        if (!im->from_mem || !im->inited || im->gpu_owned || im->wb_pending || im->cold_hinted || im->vpool || !im->mem || im->L.size < pg || img_pool_dead(im)) continue;
+        uint64_t last = atomic_load_explicit(&im->last_frame, memory_order_relaxed);
+        if (!last || frame < last + 600) continue;
+        im->cold_hinted = 1;
+        size_t hinted = hint_cold_range(im->mem, im->L.size);
+        if (hinted) { total_bytes += hinted; count++; }
+    }
+    if (count) VLOG("cold guest memory: hinted %d uploaded ranges (%.1f MiB) via MADV_PAGEOUT", count, total_bytes / 1048576.0);
+}
 void vka_tex_prepare(VkCommandBuffer cb) {
     bindless_init();
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);
     pfb_consume_locked();   // the texture IDs read through the pool in submissions done: their images stamped used, null slots written again with their images ("Texture pool reads")
     vka_tex_prune_locked();
+    {
+        static uint64_t cold_frame;
+        uint64_t f = vka_frame();
+        if (f && f >= cold_frame + 600 && VKA_ENV("DM_VK_COLD_PAGEOUT", 1)) {
+            cold_frame = f;
+            hint_cold_images_locked(f);
+        }
+    }
     bc_sync_flush(cb);
     read_watch();
     for (int i = 0; i < g_nredo; i++) {   // CPU writes to textures that already have an image (WriteTexels): from now on they follow their storage

@@ -185,6 +185,13 @@ int main(void) {
       vktl_churn g = {0}; vktl_churn_evicted(&g, 10, 2000); for (int i = 0; i < 1000; i++) vktl_churn_remade(&g, 40);
       CHECK(!vktl_churn_futile(&g, 41), "half of 2,000 made again: not futile"); }
     CHECK(vktl_gpu_gate(700 * MIB, 1024 * MIB) && !vktl_gpu_gate(1100 * MIB, 1024 * MIB) && !vktl_gpu_gate(700 * MIB, 0) && !vktl_gpu_gate(0, 1024 * MIB), "the GPU-written gate follows MemAvailable");
+    // Hokkaido zram deficit subtraction & Polar frame-budgeted pruning helpers
+    CHECK(vktl_swap_deficit(4000 * MIB, 2500 * MIB) == 0 && vktl_swap_deficit(4000 * MIB, 1200 * MIB) == 800 * MIB && vktl_swap_deficit(0, 0) == 0, "swap deficit past half used");
+    { vktl_in zs = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = 2 * GIB, .swap_total = 4000 * MIB, .swap_free = 1200 * MIB};
+      uint64_t expected = 2 * GIB + 4 * GIB - 11 * GIB / 8 - 800 * MIB;
+      CHECK(vktl_limit(&zs) == expected, "zram deficit subtracted from limit (%llu MiB)", (unsigned long long)(vktl_limit(&zs) >> 20)); }
+    CHECK(!vktl_prune_due(1000, 1000, 900, 0) && vktl_prune_due(1000, 1000, 900, 1) && !vktl_prune_due(900, 1000, 900, 1), "vktl_prune_due resumes partial prune");
+    CHECK(!vktl_budget_spent(3000000ull, 0, 5000000ull) && !vktl_budget_spent(3000000ull, 7, 5000000ull) && vktl_budget_spent(3000000ull, 8, 3000000ull), "vktl_budget_spent every 8 evictions");
     if (!fails) printf("t_android_texlimit: ok\n");
     return fails != 0;
 }

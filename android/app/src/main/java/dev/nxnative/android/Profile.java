@@ -27,7 +27,7 @@ final class Profile {
     String stamp = "";   // its "stamp" rows: "version:old SHA-256:new SHA-256", ';' between them (ShaderLibs.restamp)
     String resolution = "";   // what Game resolution sets (build.gradle resolutionOf): "window", "scale:<choice>=<scale>/<console|handheld>,…" or "" (nothing: not offered)
     String ndsr = "";    // agl's NDSR networks (build.gradle ndsrOf): the FSR stand-in's input encoding (profile ndsr_input: sqrt or linear) when the shader map has them, else ""
-    String lowRamPart = "", lowRamImg = "";   // the low-RAM keys (build.gradle lowRamOf): low_ram_place_part_mb / low_ram_img_cache_max_mb, MiB, or "" (the pack's own); the launcher passes them as DM_VK_LOW_RAM_PART_MB / DM_VK_LOW_RAM_IMG_MAX_MB
+    String lowRamPart = "", lowRamImg = "", lowRamPool = "";   // the low-RAM keys (build.gradle lowRamOf): low_ram_place_part_mb / low_ram_img_cache_max_mb / low_ram_app_pool_mb, MiB, or "" (the pack's own); the launcher passes them as DM_VK_LOW_RAM_*
     String fpsHold = "";   // the frame hold (build.gradle fpsHoldOf): the profile's fps_hold row, "on" / "off", or "" (the pack's own); the launcher passes it as DM_FPS_HOLD
     String eventGate = "";   // the CPU gates (build.gradle eventGateOf): the profile's event_gate row, "on" / "off", or "" (off); the launcher passes it as DM_VK_EVENT_GATE
     String imgPark = "", imgSupersede = "";   // the image cache's give-back (build.gradle imgParkOf, imgSupersedeOf): frames, "on" / "off", or "" (the host's default, off); the launcher passes them as DM_VK_IMG_PARK / DM_VK_IMG_SUPERSEDE
@@ -43,6 +43,7 @@ final class Profile {
     void launcherKeys(Profile d) {
         resolution = d.resolution; scene = d.scene; upscaler = hasNdsr() ? d.upscaler : upscaler; foliage = d.foliage; grass = d.grass; plants = d.plants;
         effects = d.effects; fpsHold = d.fpsHold; lowRamPart = d.lowRamPart; lowRamImg = d.lowRamImg; release = d.release;
+        if (!d.lowRamPool.isEmpty()) lowRamPool = d.lowRamPool;
         if (!d.imgPark.isEmpty()) imgPark = d.imgPark;
         if (!d.imgSupersede.isEmpty()) imgSupersede = d.imgSupersede;
         if (!d.eventGate.isEmpty()) eventGate = d.eventGate;   // (a game.tsv from before the row leaves the APK's)
@@ -193,6 +194,7 @@ final class Profile {
             p.eventGate = c.length > 21 && c[21].matches("on|off") ? c[21] : "";
             p.imgPark = c.length > 22 && c[22].matches("[0-9]{1,3}") ? c[22] : "";
             p.imgSupersede = c.length > 23 && c[23].matches("on|off") ? c[23] : "";
+            p.lowRamPool = c.length > 24 && c[24].matches("[0-9]{1,5}") ? c[24] : "";
             out.add(p);
         }
         return Collections.unmodifiableList(out);
@@ -264,7 +266,7 @@ final class Profile {
                 rows.add(c);
             }
         } catch (IOException e) { return null; }
-        String name = id, ndsrInput = "linear", scene = "", upscaler = "", fpsHold = "", release = "", lowRamPart = "", lowRamImg = "", eventGate = "", imgPark = "", imgSupersede = "";
+        String name = id, ndsrInput = "linear", scene = "", upscaler = "", fpsHold = "", release = "", lowRamPart = "", lowRamImg = "", lowRamPool = "", eventGate = "", imgPark = "", imgSupersede = "";
         List<String> presets = new ArrayList<>(), foliage = new ArrayList<>(), grass = new ArrayList<>(), plants = new ArrayList<>(), effects = new ArrayList<>();
         List<String> builds = new ArrayList<>(), scale = new ArrayList<>();
         boolean window = false;
@@ -276,6 +278,7 @@ final class Profile {
             if (c[0].equals("release") && c.length > 1 && c[1].matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) release = c[1];
             if (c[0].equals("low_ram_place_part_mb") && c.length > 1 && c[1].matches("[0-9]{1,5}")) lowRamPart = c[1];
             if (c[0].equals("low_ram_img_cache_max_mb") && c.length > 1 && c[1].matches("[0-9]{1,5}")) lowRamImg = c[1];
+            if (c[0].equals("low_ram_app_pool_mb") && c.length > 1 && c[1].matches("[0-9]{1,5}")) lowRamPool = c[1];
             if (c[0].equals("fps_hold") && c.length > 1 && (c[1].equals("on") || c[1].equals("off"))) fpsHold = c[1];
             if (c[0].equals("img_park") && c.length > 1 && c[1].matches("[0-9]{1,3}")) imgPark = c[1];
             if (c[0].equals("img_supersede") && c.length > 1 && c[1].matches("on|off")) imgSupersede = c[1];
@@ -312,6 +315,7 @@ final class Profile {
         p.fpsHold = fpsHold;
         p.lowRamPart = lowRamPart;
         p.lowRamImg = lowRamImg;
+        p.lowRamPool = lowRamPool;
         p.eventGate = eventGate;
         p.imgPark = imgPark;
         p.imgSupersede = imgSupersede;

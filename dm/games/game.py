@@ -159,6 +159,10 @@ def header(g):
     if not lpp.isdigit() or int(lpp) and not 16 <= int(lpp) <= 65536: sys.exit(f'{g.id}: low_ram_place_part_mb must be 0 (not set) or 16 to 65536 MiB: {lpp}')
     lic = g.get('low_ram_img_cache_max_mb', '0')   # a ceiling on the texture cache's measured limit, MiB (vka_tex.c img_limit_update; DM_VK_IMG_LIMIT_MB replaces both)
     if not lic.isdigit() or int(lic) and not 512 <= int(lic) <= 65536: sys.exit(f'{g.id}: low_ram_img_cache_max_mb must be 0 (not set) or 512 to 65536 MiB: {lic}')
+    lap = g.get('low_ram_app_pool_mb', '0')   # the total GetInfo reports, MiB, below app_pool, which stays the pool (hle_svc.c reported_total; DM_APP_POOL_MB sets app_pool())
+    pool_mb = g.int('app_pool') >> 20
+    if not lap.isdigit() or int(lap) and not 1024 <= int(lap) < pool_mb:
+        sys.exit(f'{g.id}: low_ram_app_pool_mb must be 0 (not set) or 1024 MiB to below the profile\'s app_pool ({pool_mb} MiB): {lap}')
     mml = g.get('mem_map_limit', 'on')   # Horizon application-pool accounting; explicit off remains supported.
     if mml not in ('on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
     cm, ic = g.get('core_mask', '0x7'), g.get('ideal_core', '0')   # the NPDM's cores (ThreadInfo min..max core; META +0xf): hle_svc.c GetInfo(CoreMask), hle_thread.c ideal core -2; 0x7 / 0 = a Switch 1 application
@@ -256,6 +260,7 @@ def header(g):
          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
          f'#define DM_GAME_TURNIP_ENV {q(tenv)}',
          f'#define DM_GAME_LOW_RAM_PLACE_PART_MB {int(lpp)}', f'#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB {int(lic)}',
+         f'#define DM_GAME_LOW_RAM_APP_POOL_MB {int(lap)}',
          '#define DM_GAME_WINDOW_FN {' + (', '.join(wfn) or '{"", 0, 0, 0, 0}') + '}', f'#define DM_GAME_NWINDOW_FN {len(wfn)}',
          '#define DM_GAME_RES_LEVELS {' + (', '.join(rlv) or '{"", 0, 0, 0, {{0, 0}}}') + '}', f'#define DM_GAME_NRES_LEVELS {len(rlv)}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
@@ -269,7 +274,7 @@ RUNTIME_LISTS = {'MODULES': 'MODULE', 'DISPLAY_VERSIONS': 'DISPLAY_VERSION', 'WI
 # for one game until rt/game_profile.h reads it and the Vulkan replay copies a staged upload's bytes, DM_COPY_SNAPSHOT)
 RUNTIME_NOT_READ = ('TEX_COPY_STAGING_BUILD', 'TEX_COPY_STAGING_PC')
 # Optional rows game_rt.c reads when they are there (0 = not set): written only when set, so a pack of a profile without them still starts on a host from before them
-RUNTIME_UNSET_OMITTED = ('LOW_RAM_PLACE_PART_MB', 'LOW_RAM_IMG_CACHE_MAX_MB')
+RUNTIME_UNSET_OMITTED = ('LOW_RAM_PLACE_PART_MB', 'LOW_RAM_IMG_CACHE_MAX_MB', 'LOW_RAM_APP_POOL_MB')
 _Q = r'"((?:[^"\\]|\\.)*)"'   # a C string literal as header() writes it
 
 

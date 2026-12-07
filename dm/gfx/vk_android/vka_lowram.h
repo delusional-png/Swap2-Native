@@ -8,12 +8,19 @@
 #ifndef VKA_LOWRAM_H
 #define VKA_LOWRAM_H
 #include <stdint.h>
+#include <string.h>
 #include "vka_texlimit.h"
+#ifndef DM_GAME_ID
+#define DM_GAME_ID ""
+#endif
 #ifndef DM_GAME_LOW_RAM_PLACE_PART_MB   // (a profile header from a game.py before the keys, a test: not set)
 #define DM_GAME_LOW_RAM_PLACE_PART_MB 0
 #endif
 #ifndef DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB
 #define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB 0
+#endif
+#ifndef DM_GAME_LOW_RAM_APP_POOL_MB
+#define DM_GAME_LOW_RAM_APP_POOL_MB 0
 #endif
 
 // The gate: 12 GiB, as upstream (the class of vktl_reserve's eighth; a 12 GB phone reports about 11 GiB). A 16 GiB gate was tried here (2026-11-24) and lost:
@@ -33,6 +40,23 @@ static inline int vklr_applies(int has, uint64_t mem_total, int force) {
 // The image cache's limit under a ceiling (0 = none): the smaller of the two
 static inline uint64_t vklr_ceiling(uint64_t limit, uint64_t ceiling) { return ceiling && limit > ceiling ? ceiling : limit; }
 
+// Hard guard: Zelda: Ocarina of Time (0400486024DEC000) sizes SetHeapSize from TotalMemorySize and needs 9216 MiB reported total.
+static inline int vklr_is_oot(const char *game_id) { return game_id && !strcmp(game_id, "0400486024DEC000"); }
+static inline int vklr_app_pool_mb(const char *game_id, int low_ram, int pool_mb) {
+    return (vklr_is_oot(game_id) || !low_ram || pool_mb < 1024) ? 0 : pool_mb;
+}
+
+// Defaults when MemTotal <= 12 GiB: frame-budgeted texture cache pruning (DM_VK_PRUNE_MS) and GPL shard/cache budget (DM_VK_GPL_SHARD_BUDGET_MB).
+static inline int vklr_default_prune_ms(uint64_t mem_total, int force) {
+    if (force >= 0) return force;
+    return mem_total && mem_total <= VKLR_MEM_TOTAL_MAX ? 3 : 0;
+}
+static inline int vklr_default_gpl_shard_budget_mb(uint64_t mem_total, int ram_saver, int force) {
+    if (force > 0) return force < 8 ? 8 : force;
+    return (ram_saver >= 2 || (mem_total && mem_total <= VKLR_MEM_TOTAL_MAX)) ? 16 : 32;
+}
+
 int vka_low_ram(void);                 // the predicate, decided once (vka_tex.c)
 int vka_low_ram_place_part_mb(void);   // the profile's low_ram_place_part_mb where the keys apply, else 0
+int vka_low_ram_app_pool_mb(void);     // the profile's low_ram_app_pool_mb where the keys apply (never on OoT), else 0
 #endif

@@ -95,6 +95,44 @@ static void mem_init(void) {
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
 #define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
+#define APP_POOL_MIN UINT64_C(0x200000)   // 2 MB
+static uint64_t env_app_pool_mb(void) { const char *e = getenv("DM_APP_POOL_MB"); long long mb = (e && *e) ? atoll(e) : 0; return mb > 0 ? (uint64_t)mb << 20 : 0; }
+static uint64_t app_pool(void) {
+    static _Atomic uint64_t cached;
+    uint64_t v = atomic_load(&cached); if (v) return v;
+    uint64_t eff = (uint64_t)APP_POOL;
+    uint64_t ov = env_app_pool_mb();
+    if (ov) eff = ov;
+    if (eff < APP_POOL_MIN) eff = APP_POOL_MIN;
+    eff -= eff % APP_POOL_MIN;
+    uint64_t exp = 0; atomic_compare_exchange_strong(&cached, &exp, eff);
+    return atomic_load(&cached);
+}
+#if defined(__ANDROID__)
+__attribute__((weak)) int vka_low_ram_app_pool_mb(void);
+#define LOW_RAM_APP_POOL_MB() (&vka_low_ram_app_pool_mb ? vka_low_ram_app_pool_mb() : 0)
+#else
+#define LOW_RAM_APP_POOL_MB() 0
+#endif
+#ifndef DM_GAME_LOW_RAM_APP_POOL_MB
+#define DM_GAME_LOW_RAM_APP_POOL_MB 0
+#endif
+#define REP_LIFT_MARGIN (UINT64_C(64) << 20)
+static _Atomic uint64_t g_rep_total;
+static int is_oot_profile(void) { return DM_GAME_ID && !strcmp(DM_GAME_ID, "0400486024DEC000"); }
+static uint64_t reported_total(void) {
+    uint64_t t = atomic_load(&g_rep_total);
+    if (t) return t;
+    uint64_t pool = app_pool();
+    const char *e = getenv("DM_APP_POOL_MB"); int has_ov = e && *e && atoll(e) > 0;
+    int lr = (has_ov || is_oot_profile()) ? 0 : LOW_RAM_APP_POOL_MB();
+    uint64_t low = (uint64_t)lr << 20, exp = 0;
+    t = low && low < pool ? low : pool;
+    if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && (has_ov || lr || DM_GAME_LOW_RAM_APP_POOL_MB))
+        LOG("[mem] reported total %.2f GB, application pool %.2f GB (%s)", t / 1073741824.0, pool / 1073741824.0,
+            has_ov ? "DM_APP_POOL_MB" : is_oot_profile() ? "OoT guard: full 9216 MiB reported total" : lr > 0 ? "the profile's low_ram_app_pool_mb: the low-RAM keys apply" : "the low-RAM keys do not apply");
+    return atomic_load(&g_rep_total);
+}
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro) n += g_mod[i].size;   // an NRO lives in memory the game allocated (its image and bss buffers)
     return (n + 0x1fffff) & ~(size_t)0x1fffff; }
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
@@ -754,15 +792,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (size < previous && map_source_busy((uintptr_t)g_heap + size, previous - size)) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0;
         }
-        if (image > APP_POOL || size > APP_POOL - image) {   // ResultLimitReached; games retry in 2 MB decrements
+        uint64_t pool = app_pool();
+        if (image > pool || size > pool - image) {   // ResultLimitReached; games retry in 2 MB decrements
             // Logged once (Mario's retries would repeat it): a game that sizes its heap as pool − used memory and does not retry stops here when its modules are larger than the used memory reported
             // (profile mem_used; the NSP script's probe boot reads this line, and sets mem_used when no SetHeapSize succeeds afterwards)
             static int once; if (!once++) LOG("[mem] SetHeapSize %#zx + modules %#zx > app pool %#llx (used memory reported %#llx + bss %#zx)", size, image_bytes() - big_bss_bytes(),
-                                              (unsigned long long)APP_POOL, (unsigned long long)DM_GAME_MEM_USED, big_bss_bytes());
+                                              (unsigned long long)pool, (unsigned long long)DM_GAME_MEM_USED, big_bss_bytes());
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         uint64_t charged = (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + atomic_load(&g_alias_mapped);
-        if (DM_GAME_MEM_MAP_LIMIT && (charged > APP_POOL || size > APP_POOL - charged)) {
+        if (DM_GAME_MEM_MAP_LIMIT && (charged > pool || size > pool - charged)) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
@@ -922,7 +961,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // UnmapPhysicalMemory of the 3.15 GB block and the same map again). Without the limit the mapped total went past the pool in the first minute and the freed block stayed mapped.
         // Off by default: Ace Attorney Investigations Collection maps a little more than the 1 GB pool its profile reports
         if (DM_GAME_MEM_MAP_LIMIT && num == 0x2C) {
-            int64_t room = (int64_t)APP_POOL - (int64_t)(g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes()) - atomic_load(&g_alias_mapped);
+            int64_t room = (int64_t)app_pool() - (int64_t)(g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes()) - atomic_load(&g_alias_mapped);
             if (need && need > room) {
                 pthread_mutex_unlock(&g_map_lock);
                 static _Atomic int nref; if (atomic_fetch_add(&nref, 1) < 8) LOG("[mem] MapPhysicalMemory +%#zx refused: %.2f GB mapped, the application pool is full (ResultLimitReached, the SDK frees cached pages and retries)",
@@ -968,7 +1007,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // the SDK maps pages that are already mapped and unmaps ranges larger than what it mapped (Engage unmaps 0x1000000 and then 0x103f000 at the same address), so counting requested sizes went negative
         { int64_t d = unmapped_bits ? unmap_d : alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
           pthread_mutex_unlock(&g_map_lock);
-          if (before >> 28 != after >> 28) LOG("[mem] alias region mapped %.2f GB (application pool %.2f GB)", after / 1073741824.0, APP_POOL / 1073741824.0); }
+          if (before >> 28 != after >> 28) { uint64_t pool = app_pool(), rt = reported_total(); char t[48] = "";
+              if (rt != pool) snprintf(t, sizeof t, ", reported total %.2f GB", rt / 1073741824.0);
+              LOG("[mem] alias region mapped %.2f GB (application pool %.2f GB%s)", after / 1073741824.0, pool / 1073741824.0, t); } }
         regs[0] = 0; return 0;
     }
     case 0x26: {  // Break(reason, ptr, size): SDK fatal abort
@@ -994,12 +1035,21 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
         case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve;   break;
         case I_StackAddr: v = (uint64_t)g_stack; break;   case I_StackSize: v = g_stack_cap; break;
-        case I_TotalMem: case I_TotalNonSys: v = APP_POOL; break;
-        case I_UsedMem:  case I_UsedNonSys:  pthread_mutex_lock(&g_map_lock);
-                                             v = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
-                                             // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-                                             if (DM_GAME_MEM_MAP_LIMIT) v += (uint64_t)atomic_load(&g_alias_mapped);
-                                             pthread_mutex_unlock(&g_map_lock); break;
+        case I_TotalMem: case I_TotalNonSys: case I_UsedMem: case I_UsedNonSys: {
+            pthread_mutex_lock(&g_map_lock);
+            uint64_t used = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
+            // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
+            if (DM_GAME_MEM_MAP_LIMIT) used += (uint64_t)atomic_load(&g_alias_mapped);
+            uint64_t rt = reported_total();
+            uint64_t pool = app_pool();
+            if (rt < pool && used + REP_LIFT_MARGIN > rt) {
+                atomic_store(&g_rep_total, pool);
+                LOG("[mem] reported total lifted %.2f -> %.2f GB: Used %.2f GB; trigger GetInfo id %llu", rt / 1073741824.0, pool / 1073741824.0,
+                    used / 1073741824.0, (unsigned long long)id);
+            }
+            v = (id == I_TotalMem || id == I_TotalNonSys) ? reported_total() : used;
+            pthread_mutex_unlock(&g_map_lock); break;
+        }
         // the system resource the NPDM declares (profile sys_resource; 32 MB without the key). The SDK's IsVirtualAddressMemoryEnabled is "total != 0": Big Brain Academy's nninitStartup
         // asks StandardAllocator for 60 GB of virtual address memory when it is, and sets a heap only when it is not (its NPDM declares none)
         case I_SysResTotal: v = DM_GAME_SYS_RESOURCE; break; case I_SysResUsed: v = DM_GAME_SYS_RESOURCE ? 0x400000 : 0; break;

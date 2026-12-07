@@ -11,6 +11,7 @@
 #include "vka_psogate.h"
 #include "vka_deadly.h"
 #include "vka_cachewrite.h"
+#include "vka_lowram.h"
 #include "vk_prewarm_seed.h"   // the profile's seed list (dm/games/<id>/vk_prewarm.bin; dm/games/game.py seed): dm_vk_prewarm_seed, dm_vk_prewarm_seed_len (0: none)
 #include "../nvn/nvn_mtl.h"
 #include <stdlib.h>
@@ -319,6 +320,22 @@ static vka_pck_ent *pck_made(size_t *n) {   // malloc'd copy, *n of them
     pthread_mutex_unlock(&g_pck_mu);
     return out;
 }
+static uint64_t pso_mem_total_bytes(void) {
+    static _Atomic uint64_t cached;
+    uint64_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v) return v;
+    uint64_t total = 0;
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char b[2048]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+        if (n > 0) { b[n] = 0; const char *p = strstr(b, "MemTotal:"); if (p) total = strtoull(p + 9, NULL, 10) << 10; }
+    }
+    atomic_compare_exchange_strong(&cached, &(uint64_t){0}, total ? total : 1);
+    return total;
+}
+static int gpl_shard_budget_mb(void) {
+    return vklr_default_gpl_shard_budget_mb(pso_mem_total_bytes(), VKA_ENV("DM_VK_RAM_SAVER", 0), VKA_ENV("DM_VK_GPL_SHARD_BUDGET_MB", -1));
+}
 static void pc_open_once(void) {
     atomic_store(&g_save_ns, now_ns());
     const char *e = getenv("DM_VK_PCACHE"), *t = getenv("DM_TEMP"), *home = getenv("HOME");
@@ -343,12 +360,21 @@ static void pc_open_once(void) {
         // into this one at load, removed once a save has written them (pw_load, pw_save). Only beside the default list of the game's own folder (DM_TEMP)
         if (t && *t) snprintf(g_pw_import, sizeof g_pw_import, "%s/vk_pipelines.import.keys", t);
     }
-    void *data = NULL; size_t n = 0;
-    FILE *f = g_pc_path[0] ? fopen(g_pc_path, "rb") : NULL;
-    if (f) {
-        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz > 32 && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) n = (size_t)sz;
-        fclose(f);
+    void *data = NULL; size_t n = 0, map_sz = 0; int mapped = 0;
+    int pcfd = g_pc_path[0] ? open(g_pc_path, O_RDONLY | O_CLOEXEC) : -1;
+    if (pcfd >= 0) {
+        struct stat st;
+        if (!fstat(pcfd, &st) && st.st_size > 32) {
+            size_t sz = (size_t)st.st_size;
+            void *m = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, pcfd, 0);
+            if (m != MAP_FAILED) { data = m; map_sz = sz; n = sz; mapped = 1; }
+            else if ((data = malloc(sz))) {
+                size_t got = 0;
+                while (got < sz) { ssize_t r = read(pcfd, (uint8_t *)data + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+                if (got == sz) n = sz; else { free(data); data = NULL; }
+            }
+        }
+        close(pcfd);
         // The header names the device: a cache of another driver is dropped here (the driver would ignore it too)
         uint32_t hl, ver, vendor, devid; uint8_t uuid[VK_UUID_SIZE];
         if (n) { memcpy(&hl, data, 4); memcpy(&ver, (uint8_t *)data + 4, 4); memcpy(&vendor, (uint8_t *)data + 8, 4); memcpy(&devid, (uint8_t *)data + 12, 4); memcpy(uuid, (uint8_t *)data + 16, VK_UUID_SIZE);
@@ -390,11 +416,17 @@ static void pc_open_once(void) {
     VkResult r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc);
     if (r && n) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc); vka_pck_free(&g_pck); n = 0; }   // (started empty after all)
     if (r) { g_pc = VK_NULL_HANDLE; VRED("vkCreatePipelineCache %d: pipelines are built without a cache", r); }
-    else if (g_pc_lib) VLOG("pipeline cache %s: %zu bytes read (stamped with shader library %016llx: %zu shaders kept from the file, %llu stale in it)", g_pc_path, n,
-                            (unsigned long long)g_pc_lib, g_pck.n, (unsigned long long)g_pck.dead);
-    else VLOG("pipeline cache %s: %zu bytes read%s", g_pc_path[0] ? g_pc_path : vka_guest_fp() ? "(none: DM_VK_GUEST_FPCR=1)" : e && !strcmp(e, "0") ? "(none: DM_VK_PCACHE=0)" : "(not kept: no DM_TEMP or HOME)", n,
-              !g_pc_path[0] ? "" : L ? " (not stamped with its shader library: DM_VK_PCACHE_STAMP=0)" : " (not stamped: no game shader library known)");
-    free(data);
+    else if (g_pc_lib) VLOG("pipeline cache %s: %zu bytes read (stamped with shader library %016llx: %zu shaders kept from the file, %llu stale in it; shard/cache budget %d MiB)", g_pc_path, n,
+                            (unsigned long long)g_pc_lib, g_pck.n, (unsigned long long)g_pck.dead, gpl_shard_budget_mb());
+    else VLOG("pipeline cache %s: %zu bytes read%s (shard/cache budget %d MiB)", g_pc_path[0] ? g_pc_path : vka_guest_fp() ? "(none: DM_VK_GUEST_FPCR=1)" : e && !strcmp(e, "0") ? "(none: DM_VK_PCACHE=0)" : "(not kept: no DM_TEMP or HOME)", n,
+              !g_pc_path[0] ? "" : L ? " (not stamped with its shader library: DM_VK_PCACHE_STAMP=0)" : " (not stamped: no game shader library known)", gpl_shard_budget_mb());
+    if (mapped) {
+        // Release page tables/page-cache pages immediately after driver ingest (ported from Polar vka_pso.c).
+        madvise(data, map_sz, MADV_DONTNEED);
+        munmap(data, map_sz);
+    } else {
+        free(data);
+    }
     deadly_load();   // the pipelines that killed this driver in earlier runs: not compiled
     heavy_load();   // the shaders earlier runs found long on this driver (build_end): the background compiles' gate runs them alone
     pw_load();
@@ -1817,7 +1849,11 @@ static void *pw_main(void *a) {
             }
         }
         gate_leave(tok);
-        if (made) atomic_fetch_add(&g_pw_made, 1); else if (!bad) atomic_fetch_add(&g_pw_had, 1);
+        if (made) {
+            uint64_t m = atomic_fetch_add(&g_pw_made, 1) + 1;
+            uint32_t step = (uint32_t)gpl_shard_budget_mb() * 4u;
+            if (step && (m % step) == 0) pw_purge();
+        } else if (!bad) atomic_fetch_add(&g_pw_had, 1);
         vkc_leave(&g_warm_gate);
         setpriority(PRIO_PROCESS, 0, 10);
     }

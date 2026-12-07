@@ -43,6 +43,13 @@ int main(void) {
     CHECK(vktl_fault_psi(7.0, 100, 0) == 7.0, "no time passed: unchanged");
     in.psi_some10 = run_faults(13000, 30);
     CHECK(vktl_limit(&in) == in.img_bytes - in.img_bytes / 8, "under the thrash the limit gives an eighth back (%llu MiB)", (unsigned long long)(vktl_limit(&in) >> 20));
+    // Hard OoT guard on low_ram_app_pool_mb and <= 12 GiB defaults for prune_ms & GPL shard budget
+    CHECK(vklr_is_oot("0400486024DEC000") && !vklr_is_oot("04007EF01F8AE000"), "OoT TID detection");
+    CHECK(vklr_app_pool_mb("0400486024DEC000", 1, 5632) == 0, "OoT NEVER caps reported total");
+    CHECK(vklr_app_pool_mb("04007EF01F8AE000", 1, 5632) == 5632 && vklr_app_pool_mb("04007EF01F8AE000", 0, 5632) == 0, "selective low_ram_app_pool_mb");
+    CHECK(vklr_default_prune_ms(11265 * MIB, -1) == 3 && vklr_default_prune_ms(16 * GIB, -1) == 0 && vklr_default_prune_ms(11265 * MIB, 5) == 5, "DM_VK_PRUNE_MS <= 12 GiB default");
+    CHECK(vklr_default_gpl_shard_budget_mb(11265 * MIB, 0, -1) == 16 && vklr_default_gpl_shard_budget_mb(16 * GIB, 0, -1) == 32 &&
+          vklr_default_gpl_shard_budget_mb(16 * GIB, 2, -1) == 16 && vklr_default_gpl_shard_budget_mb(11265 * MIB, 0, 4) == 8, "DM_VK_GPL_SHARD_BUDGET_MB <= 12 GiB default");
     if (!fails) printf("t_android_lowram: ok\n");
     return fails != 0;
 }
