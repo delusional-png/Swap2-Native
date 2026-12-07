@@ -9,6 +9,7 @@
 // stretch and 94-98 ms after 2.6 s of idle GPU: its clock follows load). DM_VK_ADPF_GPU=0 (live) reports CPU time only
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_aff.h"
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -34,12 +35,16 @@ static struct {
     // API 36: a session made from a creation config, marked as part of the graphics pipeline (the frame's work, CPU and GPU, rather than any thread's); the feature query
     void *(*cfg_create)(void); void (*cfg_release)(void *); void (*cfg_tids)(void *, const int32_t *, size_t); void (*cfg_target)(void *, int64_t); void (*cfg_pipeline)(void *, _Bool);
     int (*create_cfg)(APerformanceHintManager *, void *, APerformanceHintSession **); _Bool (*feature)(int);
+    // API 35+: power efficiency mode for background shader/compiler ADPF session (ported from Hokkaido adpf.cpp)
+    int (*set_power_eff)(APerformanceHintSession *, _Bool);
 } H;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static APerformanceHintSession *g_s; static int g_state;   // 0 not tried, 1 usable, -1 not available / off
-enum { MAXT = 16 };
+enum { MAXT = 16, MAXBG = 32 };
 static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
 static int64_t g_target = 16666667;
+static APerformanceHintSession *g_bg_s;
+static int32_t g_bg_tid[MAXBG]; static int g_bg_nt, g_bg_dirty;
 
 static int avail(void) {
     if (g_state) return g_state > 0;
@@ -56,6 +61,7 @@ static int avail(void) {
     H.cfg_create = dlsym(h, "ASessionCreationConfig_create"); H.cfg_release = dlsym(h, "ASessionCreationConfig_release"); H.cfg_tids = dlsym(h, "ASessionCreationConfig_setTids");
     H.cfg_target = dlsym(h, "ASessionCreationConfig_setTargetWorkDurationNanos"); H.cfg_pipeline = dlsym(h, "ASessionCreationConfig_setGraphicsPipeline");
     H.create_cfg = dlsym(h, "APerformanceHint_createSessionUsingConfig"); H.feature = dlsym(h, "APerformanceHint_isFeatureSupported");
+    H.set_power_eff = dlsym(h, "APerformanceHint_setPreferPowerEfficiency");
     if (H.feature) {   // APerformanceHintFeature in the NDK's order: sessions, power efficiency, surface binding, graphics pipeline, auto CPU, auto GPU
         static const char *const nm[] = {"sessions", "power efficiency", "surface binding", "graphics pipeline", "auto CPU", "auto GPU"};
         char b[160]; size_t o = 0; for (int i = 0; i < 6 && o < sizeof b; i++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%s %d", i ? "," : "", nm[i], (int)H.feature(i));
@@ -94,6 +100,32 @@ void vka_perf_thread(int nice) {
     int k = 0; while (k < g_nt && g_tid[k] != t) k++;
     if (k == g_nt && g_nt < MAXT) { g_tid[g_nt++] = t; g_dirty = 1; }
     session_update();
+    pthread_mutex_unlock(&g_mu);
+}
+// Background shader/compiler/fileback session (ported from Hokkaido adpf.cpp): setPreferPowerEfficiency(true) keeps EAS workers off the Prime X4 rail.
+static void bg_session_update(void) {   // g_mu held
+    if (!g_bg_dirty || !g_bg_nt || !H.set_power_eff) return;
+    g_bg_dirty = 0;
+    if (g_bg_s && H.threads && !H.threads(g_bg_s, g_bg_tid, (size_t)g_bg_nt)) return;
+    if (g_bg_s && H.close) H.close(g_bg_s);
+    g_bg_s = H.create(H.get(), g_bg_tid, (size_t)g_bg_nt, 0);
+    if (!g_bg_s) g_bg_s = H.create(H.get(), g_bg_tid, (size_t)g_bg_nt, 16666667);
+    if (!g_bg_s) { static int n; if (n++ < 2) VRED("ADPF background session of %d threads not made", g_bg_nt); return; }
+    int rc = H.set_power_eff(g_bg_s, 1);
+    static int logged;
+    if (!logged++) VLOG("ADPF background session (power efficiency=%d): %d threads", rc == 0, g_bg_nt);
+}
+void vka_perf_bg_thread(int nice) {
+    static __thread int in_bg;
+    if (in_bg) return;
+    in_bg = 1;
+    if (nice) setpriority(PRIO_PROCESS, 0, nice);
+    if (!VKA_ENV("DM_VK_ADPF_BG", 1) || !avail() || !H.set_power_eff) return;
+    int32_t t = (int32_t)gettid();
+    pthread_mutex_lock(&g_mu);
+    int k = 0; while (k < g_bg_nt && g_bg_tid[k] != t) k++;
+    if (k == g_bg_nt && g_bg_nt < MAXBG) { g_bg_tid[g_bg_nt++] = t; g_bg_dirty = 1; }
+    bg_session_update();
     pthread_mutex_unlock(&g_mu);
 }
 // Once per frame, on the thread that presents (mtl_present): the present period the game asked for, and this thread's CPU time since its last present as the work done
@@ -243,6 +275,7 @@ static void ts_busiest(const tsnap *base, const tsnap *now, char *out, size_t n)
 }
 static void *ts_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "dm-lfthreads");
+    if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little); }
     tsnap *tmp = malloc(sizeof *tmp), *base = malloc(sizeof *base); if (!tmp || !base) return NULL;
     uint64_t next = 0;
     pthread_mutex_lock(&g_tsmu);
@@ -312,13 +345,20 @@ void mtl_gpu_extra(uint64_t f, char *out, size_t n) {
 // second (callers ask every frame; the headroom answers NaN to faster calls, and then the last reading stands). DM_THERMAL_FAKE=<0-3> (live) answers that value instead,
 // to try the cap on a cool phone; DM_THERMAL_CAP=0 turns the cap off (hle_nvn.c)
 typedef struct AThermalManager AThermalManager;
-int dm_thermal_now(void) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static int tried, state = -1; static uint64_t last; static float head = -1;
+static void thermal_poll_locked(int *out_state, int *out_compiler_lvl, float *out_headroom) {
+    static int tried, state = -1, comp_lvl;
+    static uint64_t last; static float head = -1;
     static AThermalManager *m; static int (*status)(AThermalManager *); static float (*headroom)(AThermalManager *, int);
-    const char *fk = getenv("DM_THERMAL_FAKE"); if (fk && *fk) return atoi(fk);
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    if (pthread_mutex_trylock(&mu)) return state;   // (another thread is reading it: the last state)
+    const char *fk = getenv("DM_THERMAL_FAKE");
+    if (fk && *fk) {
+        int s = atoi(fk);
+        if (out_state) *out_state = s;
+        if (out_compiler_lvl) *out_compiler_lvl = s >= 2 ? 2 : s >= 1 ? 1 : 0;
+        if (out_headroom) *out_headroom = s >= 2 ? 1.0f : s >= 1 ? 0.85f : 0.0f;
+        return;
+    }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
     if (!tried) {
         tried = 1;
         void *h = dlopen("libandroid.so", RTLD_NOW);
@@ -336,8 +376,29 @@ int dm_thermal_now(void) {
         if (head >= 1.0f && s < 2) s = 2;
         if (s != state) VLOG("thermal state %d (platform status %d, headroom %.2f)", s, st, head);
         state = s;
+        // Compiler worker throttling: 1 at THERMAL_STATUS_MODERATE (2) or headroom >= 0.85f, 2 at THERMAL_STATUS_SEVERE (3+) or headroom >= 1.0f.
+        comp_lvl = (st >= 3 || head >= 1.0f) ? 2 : (st >= 2 || head >= 0.85f) ? 1 : 0;
     }
-    int r = state;
+    if (out_state) *out_state = state;
+    if (out_compiler_lvl) *out_compiler_lvl = comp_lvl;
+    if (out_headroom) *out_headroom = head;
+}
+int dm_thermal_now(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int cached = -1;
+    if (pthread_mutex_trylock(&mu)) return cached;
+    thermal_poll_locked(&cached, NULL, NULL);
+    int r = cached;
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+int vka_thermal_compiler_level(float *headroom_out) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int cached_lvl; static float cached_hr = -1;
+    if (pthread_mutex_trylock(&mu)) { if (headroom_out) *headroom_out = cached_hr; return cached_lvl; }
+    thermal_poll_locked(NULL, &cached_lvl, &cached_hr);
+    int r = cached_lvl;
+    if (headroom_out) *headroom_out = cached_hr;
     pthread_mutex_unlock(&mu);
     return r;
 }

@@ -1,8 +1,12 @@
 // The launcher's JNI shim (dev.nxnative.android.Native): starts the host's nxhost_main on a thread of its own and carries the host's output to a log file and to logcat.
 // It also hands the game screen's Surface, the input events and the Activity lifecycle on to the host, and runs the Vulkan selftest, through the C entry points libnxhost.so
 // exports (dm/host/android/input_android.h, dm/gfx/vk_android/vk_android.h). They are weak, so a host without one still loads, and the call does nothing (android/README.md).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -26,6 +30,7 @@ int nxhost_main(int argc, char **argv);
 // ---- The host's launcher interface: the headers are the host's own, so a signature change there fails here at compile time; every entry point is weak ----
 #include "input_android.h"
 #include "vk_android.h"
+#include "vka_aff.h"
 #pragma weak nxhost_set_window
 #pragma weak nxhost_vk_selftest
 #pragma weak nxhost_input_device_added
@@ -442,3 +447,68 @@ JNIEXPORT jstring JNICALL Java_dev_nxnative_android_Native_prepareStatus(JNIEnv 
     return (*env)->NewStringUTF(env, buf);
 }
 JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_prepareSkip(JNIEnv *env, jclass cls) { (void)env; (void)cls; if (nxhost_pso_prepare_skip) nxhost_pso_prepare_skip(); }
+
+// ---- Foreground affinity re-pinning (ported from BananaNative Native.pinThreads + Polar vka_aff.h):
+// Android resets thread affinity to all cores across background/foreground transitions; re-pin render and background threads on resume. ----
+static uint32_t env_aff_mask(const char *key) {
+    const char *e = getenv(key);
+    if (!e || !*e) return 0;
+    unsigned long v = strtoul(e, NULL, 0);
+    return (uint32_t)v;
+}
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    static vka_aff_masks topo;
+    static int ready;
+    const char *auto_e = getenv("DM_VK_AFF_AUTO");
+    if (auto_e && *auto_e && !atoi(auto_e)) return 0;
+    if (!ready) {
+        topo = vka_aff_topology();
+        ready = 1;
+        if (topo.fast) {
+            fprintf(stderr, "[nxlaunch] thread placement: replay=%#x enc=%#x mid=%#x prime=%#x little=%#x\n",
+                    topo.replay, topo.enc, topo.mid, topo.prime, topo.little);
+        }
+    }
+    uint32_t ov_all = env_aff_mask("DM_VK_AFF_ALL");
+    uint32_t ov_replay = env_aff_mask("DM_VK_AFF_REPLAY");
+    uint32_t ov_enc = env_aff_mask("DM_VK_AFF_ENC");
+    const char *mf_e = getenv("DM_VK_AFF_MID_FIRST");
+    int mid_first = mf_e && atoi(mf_e) != 0;
+    if (!topo.fast && !ov_all && !ov_replay && !ov_enc) return -1;
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int placed = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
+        char path[64], name[32] = "";
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (!fgets(name, sizeof name, f)) name[0] = 0;
+        fclose(f);
+        name[strcspn(name, "\n")] = 0;
+        uint32_t mask = 0;
+        if (ov_all) {
+            mask = ov_all;
+        } else if (!strcmp(name, "vk-replay")) {
+            mask = ov_replay ? ov_replay : (mid_first && topo.mid && topo.prime) ? 0 : topo.replay;
+        } else if (!strcmp(name, "vk-enc")) {
+            mask = ov_enc ? ov_enc : topo.enc;
+        } else if (!strcmp(name, "vk-upload") || !strcmp(name, "vk-pcache") || !strcmp(name, "vk-prewarm") || !strcmp(name, "dm-lfthreads")) {
+            mask = topo.little;
+        } else if (!strcmp(name, "vk-psoasync") || !strcmp(name, "vk-psopt") || !strcmp(name, "vk-fbwrite")) {
+            mask = topo.little | topo.mid;
+        }
+        if (!mask) continue;
+        cpu_set_t to, cur;
+        CPU_ZERO(&to);
+        for (int c = 0; c < 32; c++) if (mask >> c & 1u) CPU_SET(c, &to);
+        if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, &to)) continue;
+        if (!sched_setaffinity(tid, sizeof to, &to)) placed++;
+    }
+    closedir(d);
+    return placed;
+}

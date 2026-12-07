@@ -23,6 +23,7 @@
 #include "../nvn/nvn_dirty.h"
 #include "vka_place.h"
 #include "vka_lowram.h"
+#include "vka_aff.h"
 #include "../../host/dm.h"
 #include <errno.h>
 #include <sched.h>
@@ -1653,6 +1654,8 @@ enum { FBW_START, FBW_PUNCH, FBW_CLOSE };
 static struct { pthread_mutex_t mu; pthread_cond_t cv, room; struct { int fd, op; int64_t off, len; } q[256]; unsigned h, t; int up; } g_fbw = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
 static void *fbw_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-fbwrite");
+    if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little | aff.mid); }
+    vka_perf_bg_thread(10);
     pthread_mutex_lock(&g_fbw.mu);
     for (;;) {
         while (g_fbw.h == g_fbw.t) pthread_cond_wait(&g_fbw.cv, &g_fbw.mu);

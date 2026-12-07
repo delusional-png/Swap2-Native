@@ -24,6 +24,7 @@
 #include "vka_zshare.h"
 #include "vka_texlimit.h"
 #include "vka_lowram.h"
+#include "vka_aff.h"
 #include <sys/resource.h>
 #include "vka_spvpatch.h"   // (VKA_PFB_* flags: "Texture pool reads")
 #include "vka_bcdec.h"
@@ -1949,6 +1950,7 @@ static void up_run(void) {   // take parts until none is left
 }
 static void *up_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-upload"); vka_host_fp("vk-upload");
+    if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little); }
     uint64_t seen = 0;
     for (;;) {
         pthread_mutex_lock(&UP.mu); while (UP.gen == seen) pthread_cond_wait(&UP.cv, &UP.mu); seen = UP.gen; pthread_mutex_unlock(&UP.mu);

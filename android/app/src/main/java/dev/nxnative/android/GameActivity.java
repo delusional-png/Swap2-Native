@@ -965,6 +965,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         paused = false;
         pausedView.setVisibility(View.GONE);
         Native.lifecycle(5);
+        Native.pinThreads();
         if (resumedNow) Native.motionStart();
     }
 
@@ -988,6 +989,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!started) return;
         GameKeepAlive.ensure(this, getIntent());   // while the screen shows (Android refuses it from the background); asked again at each return until it runs
         Native.lifecycle(3);
+        Native.pinThreads();
+        ui.postDelayed(() -> { if (started && !paused) Native.pinThreads(); }, 500);
         Native.motionRotation(getDisplay().getRotation());
         if (!paused) Native.motionStart();   // paused: the sensors stay off (they would wake the host at their rate for a frozen game); unpause starts them
     }

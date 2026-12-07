@@ -12,6 +12,7 @@
 #include "vka_deadly.h"
 #include "vka_cachewrite.h"
 #include "vka_lowram.h"
+#include "vka_aff.h"
 #include "vk_prewarm_seed.h"   // the profile's seed list (dm/games/<id>/vk_prewarm.bin; dm/games/game.py seed): dm_vk_prewarm_seed, dm_vk_prewarm_seed_len (0: none)
 #include "../nvn/nvn_mtl.h"
 #include <stdlib.h>
@@ -479,8 +480,16 @@ static void save_now(void) {
                             (unsigned long long)made, keys, dt / 1e6);
     free(d);
 }
+static void pso_pin_bg(int allow_mid) {
+    if (!VKA_ENV("DM_VK_AFF_AUTO", 1) || VKA_ENV("DM_VK_AFF_ALL", 0)) return;
+    vka_aff_masks aff = vka_aff_topology();
+    uint32_t m = allow_mid ? (aff.little | aff.mid) : aff.little;
+    if (m) vka_aff_pin_self(m);
+}
 static void *saver_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-pcache"); vka_host_fp("vk-pcache");
+    pso_pin_bg(0);
+    vka_perf_bg_thread(10);
     for (;;) {
         pthread_mutex_lock(&g_sv_mu);
         for (;;) {
@@ -1411,6 +1420,8 @@ static void *opt_main(void *a) {
     // Under the game's threads, as the prewarm and asynchronous threads: nothing waits for an optimized pipeline (its linked one draws meanwhile). It kept the priority of
     // the thread that queued its first job: the replay thread's without DM_VK_PSO_ASYNC (upstream v0.3.11)
     setpriority(PRIO_PROCESS, 0, 10); t_spec = 1;
+    pso_pin_bg(1);
+    vka_perf_bg_thread(0);
     for (;;) {
         pause_point();
         pthread_mutex_lock(&g_opt_mu);
@@ -1654,7 +1665,16 @@ static int warm_limit(void *unused) {
     uint64_t available = mem_avail_mb();
     int reserve = VKA_ENV("DM_VK_PREWARM_MEM_MB", 2048);
     if (atomic_load(&g_demand_waiters) || (reserve > 0 && available && available < (uint64_t)reserve)) return 0;
+    float hr = -1; int th = vka_thermal_compiler_level(&hr);
+    if (th >= 2 && !atomic_load(&g_prep)) {
+        static _Atomic int nt2; if (!atomic_exchange(&nt2, 1)) VLOG("thermal throttle: pausing background prewarm (severe, headroom %.2f)", hr);
+        return 0;
+    }
     int n = VKA_ENV("DM_VK_PREWARM_CONCURRENCY", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 1 : g_warm_only || atomic_load(&g_prep) ? 4 : 2);   // (warming alone, or the boot hold where the game waits: as many as the threads)
+    if (th >= 1 && n > 1) {
+        static _Atomic int nt1; if (!atomic_exchange(&nt1, 1)) VLOG("thermal throttle: clamping prewarm concurrency to 1 (moderate/headroom %.2f)", hr);
+        n = 1;
+    }
     return n < 1 ? 1 : n > 4 ? 4 : n;
 }
 // ---------- The boot hold (DM_VK_PREPARE; Banana Native v0.3.52 #576) ----------
@@ -1737,6 +1757,8 @@ static void pw_purge(void) {
 static void *pw_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-prewarm"); vka_host_fp("vk-prewarm");
     setpriority(PRIO_PROCESS, 0, 10); t_spec = 1;
+    pso_pin_bg(0);
+    vka_perf_bg_thread(0);
     uint32_t max = (uint32_t)VKA_ENV("DM_VK_PREWARM_MAX", 8192);
     size_t *offs = NULL;
     uint32_t n = g_pw_load_n, nm = 0, me = atomic_fetch_add(&g_pw_tix, 1);
@@ -1993,8 +2015,11 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
 static void *as_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-psoasync"); vka_host_fp("vk-psoasync");
     setpriority(PRIO_PROCESS, 0, 10);   // under the game's threads, as the prewarm threads: no frame waits for these builds (their draws are skipped instead)
+    pso_pin_bg(1);
+    vka_perf_bg_thread(0);
     for (;;) {
         pause_point();
+        while (!atomic_load(&g_demand_waiters) && vka_thermal_compiler_level(NULL) >= 2) { usleep(250000); pause_point(); }
         pthread_mutex_lock(&g_as_mu);
         while (!g_as_head) pthread_cond_wait(&g_as_cv, &g_as_mu);
         // The oldest (the head) in its turn, else the cheapest (the first of least cost: arrival order among equals)

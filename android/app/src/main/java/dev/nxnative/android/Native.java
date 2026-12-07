@@ -134,4 +134,7 @@ final class Native {
 
     /** Ends the boot hold: the game goes on and the rest of the pipelines are made beside it (nothing from a host without it) */
     static native void prepareSkip();
+
+    /** Re-applies 1+5+2 / heterogeneous cluster affinity to host render and background threads after foreground transitions. */
+    static native int pinThreads();
 }
