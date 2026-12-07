@@ -1,6 +1,7 @@
 using Ryujinx.Graphics.Shader.Decoders;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
+using System;
 using System.Collections.Generic;
 using System.Numerics;
 using static Ryujinx.Graphics.Shader.Instructions.InstEmitAluHelper;
@@ -18,6 +19,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             x(AmpereOpcodes.Ipa, InstName.Ipa, AIpa, N);
             x(AmpereOpcodes.IpaIdx, InstName.Ipa, AIpa, N);
+            x(0x3ad, InstName.Ipa, ALdTram, N);
             x(AmpereOpcodes.Ald, InstName.Ald, AAld, N);
             x(AmpereOpcodes.Ast, InstName.Ast, AAst, N, writesRd: false);
 
@@ -94,6 +96,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IpaOp ipaOp = x.Bits(78, 80) == 1 ? IpaOp.Constant : IpaOp.Pass;
 
             EmitIpa(context, idxAddress, addr, ipaOp, RegisterConsts.RegisterZeroIndex, false, x.Rd);
+        }
+
+        // LDTRAM Rd, a[addr] (0x3ad): a user attribute word as the triangle's vertices hold it, not interpolated (Mesa NAK's OpLdTram, which lowers load_input_vertex with it): addr 64..72
+        // in words; with 72 clear (.AB) Rd gets vertex 0's word and Rd + 1 vertex 1's, with it set (.C) Rd gets vertex 2's.
+        public static void ALdTram(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            int addr = x.Bits(64, 72) << 2;
+            bool vertexC = x.Bits(72, 73) != 0;
+
+            if (addr is < AttributeConsts.UserAttributeBase or >= AttributeConsts.UserAttributeEnd)
+            {
+                throw new NotSupportedException($"LDTRAM of a[0x{addr:x}], not a user attribute");
+            }
+
+            int location = (addr - AttributeConsts.UserAttributeBase) >> 4;
+            int component = (addr >> 2) & 3;
+
+            for (int i = 0; i < (vertexC ? 1 : 2); i++)
+            {
+                if (x.Rd + i >= RegisterConsts.RegisterZeroIndex)
+                {
+                    break;
+                }
+
+                Operand value = context.Load(StorageKind.Input, IoVariable.UserDefinedPerVertex, null, Const(location * 3 + (vertexC ? 2 : i)), Const(component));
+
+                context.Copy(Register(x.Rd + i, RegisterType.Gpr), value);
+            }
         }
 
         // Geometry and tessellation stages. OUT (opcode 0x124 in the ALU forms): Rd = the new output handle, Ra the old, the stream in the second source; 78..80 emit (1),
@@ -173,10 +204,60 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (!x.Bit(77) && x.Ra != RegisterConsts.RegisterZeroIndex)
             {
+                if (x.Bit(76))
+                {
+                    // AST.P addresses the patch map, including the six tessellation factors at 0..0x17. Welcome Tour's Bezel hull shader writes
+                    // its outer factor at InvocationId * 4 (Ra), then its inner factor at 0x10. The ordinary attribute path only takes a fixed offset.
+                    Operand address = GetSrcReg(context, x.Ra);
+
+                    for (int i = 0; i <= x.Bits(74, 76) && x.Rb + i <= RegisterConsts.RegisterZeroIndex; i++)
+                    {
+                        AStorePatchIndexed(context, context.IAdd(address, Const(x.Bits(40, 50) + i * 4)), GetSrcReg(context, x.Rb + i));
+                    }
+
+                    return;
+                }
+
                 throw AFail(context, "AST with an offset register and an address");
             }
 
             EmitAst(context, x.Ra, x.Rb, x.Bits(40, 50), x.Bits(74, 76), x.Bit(76), x.Bit(77));
+        }
+
+        private static void AStorePatchIndexed(EmitterContext context, Operand address, Operand value)
+        {
+            Operand end = Label();
+            Operand inner = Label();
+            Operand user = Label();
+            Operand word = context.ShiftRightU32(address, Const(2));
+
+            context.BranchIfFalse(inner, context.ICompareLessUnsigned(word, Const(4)));
+            context.Store(StorageKind.OutputPerPatch, IoVariable.TessellationLevelOuter, null, word, value);
+            context.Branch(end);
+            context.MarkLabel(inner);
+
+            context.BranchIfFalse(user, context.ICompareLessUnsigned(word, Const(6)));
+            context.Store(StorageKind.OutputPerPatch, IoVariable.TessellationLevelInner, null, context.ISubtract(word, Const(4)), value);
+            context.Branch(end);
+            context.MarkLabel(user);
+
+            // A location must be constant in the SPIR-V interface, while its vector component may be indexed. Dispatch by location, with the
+            // final half-vector bounded by the patch map's end (0x200). Addresses outside the map have no output, as for an invalid fixed offset.
+            context.BranchIfTrue(end, context.ICompareGreaterOrEqualUnsigned(address, Const(AttributeConsts.UserAttributePerPatchEnd)));
+            Operand relative = context.ISubtract(address, Const(AttributeConsts.UserAttributePerPatchBase));
+            Operand location = context.ShiftRightU32(relative, Const(4));
+            Operand component = context.BitwiseAnd(context.ShiftRightU32(relative, Const(2)), Const(3));
+
+            for (int i = 0; i < (AttributeConsts.UserAttributePerPatchEnd - AttributeConsts.UserAttributePerPatchBase + 15) / 16; i++)
+            {
+                Operand next = Label();
+                context.BranchIfFalse(next, context.ICompareEqual(location, Const(i)));
+                context.Store(StorageKind.OutputPerPatch, IoVariable.UserDefined, null, Const(i), component, value);
+                context.Branch(end);
+                context.MarkLabel(next);
+            }
+
+            context.MarkLabel(end);
         }
 
         // ---- global memory ----

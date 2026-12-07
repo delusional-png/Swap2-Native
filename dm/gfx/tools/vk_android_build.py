@@ -351,6 +351,15 @@ if _bad: sys.exit('\n'.join('[RED] translator does not match the lock file: ' + 
 GAME = dmsh_chain.load_game(); INPUTS = dmsh_chain.inputs(GAME)
 import dmsh_facts
 FACTS = dmsh_facts.load()
+_split_facts = os.path.join(os.path.dirname(os.path.abspath(dm_dir)), 'shader_facts.tsv')
+if os.path.isfile(_split_facts):   # the split's mesh layouts for profiles whose shader_facts.tsv predates them (as load_pairs takes pso_pairs.tsv)
+    for _ln in open(_split_facts):
+        if not _ln.strip() or _ln.startswith('#'): continue
+        _k, _v = _ln.rstrip('\n').split('\t', 1); _sf = json.loads(_v)
+        if _k not in FACTS: FACTS[_k] = _sf
+        elif 'mesh' in _sf and 'mesh' not in FACTS[_k]:
+            for _fld in ('local', 'shared', 'mesh', 'mesh_topology', 'pair'):
+                if _fld in _sf and (_fld not in FACTS[_k] or _fld in ('mesh', 'mesh_topology', 'pair')): FACTS[_k][_fld] = _sf[_fld]
 NS = borrow({'os': os, 're': re, 'mmap': mmap, 'sys': sys, 'struct': struct, 'collections': collections, 'abi': abi, 'dmsh_ampere': dmsh_ampere, 'FACTS': FACTS,
              'TEX_BASE': abi.C2_TEX, 'IMG_BASE': abi.C2_IMG, 'IMG_SLOTS': abi.C2_IMG_SLOTS, 'SEPTEX_BASE': abi.C2_SEPTEX, 'SEPTEX_SLOT0': abi.SEPTEX_SLOT0, 'SAMP_BASE': abi.C2_SAMP})
 out = os.path.join(cache_root, VK['DIR_PREFIX'] + VKV); os.makedirs(out, exist_ok=True)
@@ -429,6 +438,57 @@ def query_3d_slots(m):
     for r in res:
         if r['dim'] and r['dim']['dim'] == 2: w3 |= words(r['name'])
     return [r['id'] for r in res if r['dim'] and r['dim']['dim'] == 1 and not r['dim']['array'] and words(r['name']) & w3]
+
+
+UBO_TABLE_MIN = 33   # a texture array from a uniform buffer this long or longer is read through the pools (vk_android_spv.py ubo_handle_tables); shorter ones stay descriptor arrays
+
+
+def ubo_table_specs(m):
+    """The texture arrays the shader indexes by a handle's position in one of the game's uniform buffers (Ryujinx's BindlessToArray over c[3..16], <stage>_t<type>_cb<slots>_<handle>,
+    which Program.cs sizes to 8,192 elements: every handle 64 KiB holds) → vk_android_spv.py ubo_handle_tables' specs. The replay walks a descriptor array element by element,
+    one descriptor each and at most 512 a stage (vka_draw.c): Nintendo Switch 2 Welcome Tour's 416 character and prop shaders had every draw skipped (docs/reference/shaders.md,
+    Arrays of 8,192 handles in a uniform buffer). Images and buffer textures stay at 32 elements in the translator and keep their descriptors"""
+    specs = {}
+    for r in m.resources():
+        if r['desc'] not in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE) or r['count'] < UBO_TABLE_MIN or not r['dim'] or r['dim']['dim'] == spv.DIM_BUFFER: continue
+        if r['name'].endswith(POOL_SUFFIX): continue
+        sp = ubo_tex_spec(r['name'])
+        if sp: specs[r['id']] = sp
+    return specs
+
+
+def ubo_tex_spec(name):
+    """A uniform-buffer texture's name → its vk_android_spv.py ubo_handle_tables spec, or None"""
+    d = NS['decode_ubo_tex'](name)
+    if not d: return None
+    (slot, off), s = d
+    return {'prefix': name.split('_', 1)[0], 'slot': slot, 'off': off,
+            'samp': ('id', s[1]) if s[0] == 'id' else None if s == (slot, off) else (s[0], s[1])}   # the handle's own high 12 bits, a constant, or one word ORed in
+
+
+def pool_textures(stage, binds, res, m):
+    """A stage with more set-0 bindings than its range (VK STAGE_BINDINGS, 64: the replay keeps a stage's bindings in 64-bit masks) reads enough of its single uniform-buffer
+    textures (TEX_UBO, one element) through the pools to fit, first those whose uniform blocks the shader already reads (no new binding for the handle word), then those placed
+    last: vk_android_spv.py ubo_handle_tables loads the handle word from the uniform block and indexes
+    the texture and sampler pools with its IDs, as for the 8,192-element arrays. Nintendo Switch 2 Welcome Tour's bezel_pbr pixel shaders bind up to 55 such textures beside 8
+    uniform buffers, 2 storage buffers and the driver's, 66 to 69 in all (docs/reference/shaders.md, More set-0 bindings than a stage's range). A shader that fits is left as it is.
+    → (the binding records, classified again when textures moved, the number moved)"""
+    moved, tried = 0, set()
+    while True:
+        over = sum(1 for e in binds if e['kind'] not in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL)) - VK['STAGE_BINDINGS']
+        if over <= 0: return binds, moved
+        blocks = {e['reg'] for e in binds if e['kind'] == abi.KIND_CBUF}
+        def new_blocks(e, blocks=blocks):   # the uniform blocks reading its handle would add (a texture's slot need not be a block the shader reads)
+            sp = ubo_tex_spec(e['name']); s = sp['samp']
+            return len(({sp['slot']} | ({s[0]} if isinstance(s, tuple) and s[0] != 'id' else set())) - blocks)
+        cand = sorted((e for e in binds if e['kind'] == abi.KIND_TEX_UBO and e['count'] <= 1 and e['desc'] in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE)
+                       and e['dim'] and e['dim']['dim'] != spv.DIM_BUFFER and e['id'] not in tried and ubo_tex_spec(e['name'])),
+                      key=lambda e: (new_blocks(e), -e['tbind']))[:over]   # those whose blocks the shader has first, then those placed last
+        if not cand: return binds, moved   # (place then refuses the shader)
+        tried |= {e['id'] for e in cand}   # (one ubo_handle_tables leaves as it is, used other than by image instructions, is not tried again)
+        moved += spv.ubo_handle_tables(m, {e['id']: ubo_tex_spec(e['name']) for e in cand})
+        binds = [classify(stage, r, res, m) for r in m.resources()]
+        storage_slots(stage, binds, res)
 
 
 def classify(stage, r, res, m):
@@ -607,8 +667,10 @@ def finish(key, w, job, c1):
     hmma = stage == 'cs' and spv.hmma_lds(m)   # the HMMA helper's calls lowered at their sites, gathers shared (vk_android_spv.py hmma_lds)
     scse = spv.shuffle_cse(m)   # shuffles with their constant addends taken out, repeats in a block shared: the base module and, below, shuffle_lds's (vk_android_spv.py shuffle_cse)
     spv.query_dim3(m, query_3d_slots(m))   # 2D slots only size-queried, whose handle the shader binds as 3D too: 3D (vk_android_spv.py query_dim3)
+    ubo_tables = spv.ubo_handle_tables(m, ubo_table_specs(m))   # texture arrays of 8,192 uniform-buffer handles read through the pools (vk_android_spv.py ubo_handle_tables)
     binds = [classify(stage, r, res, m) for r in m.resources()]
     storage_slots(stage, binds, res)
+    binds, tex_pool = pool_textures(stage, binds, res, m)   # past the stage's binding range: single uniform-buffer textures read through the pools
     try: place(stage, binds, m)
     except ValueError as e: return 'reflection failed', str(e)[:160], None
     c0 = next((e['id'] for e in binds if e['kind'] == abi.KIND_DRVCB and e['reg'] == 0), None)   # the driver's base-instance word from BaseInstance (vk_android_spv.py base_instance)
@@ -678,9 +740,10 @@ def finish(key, w, job, c1):
             if not sp: e['kind'] = abi.KIND_UNKNOWN; continue   # (the replay then refuses the shader)
             e['bytes'] = sp['bytes']; shared = sp['workgroup']
     refl = {'key': key, 'stage': stage, 'source': f'{name}#{k}', 'pc_paired': pc_of[key], 'c1': c1.hex(), 'local': job.get('local') or [1, 1, 1], 'shared': shared,
-            'notes': res['notes'], 'vs_pad': pad, 'mesh': res.get('mesh'), 'ps_prim': prim, 'caps_dropped': dropped, 'caps_added': added, 'precise': n_precise, 'hmma_lds': hmma, 'shuffle_cse': list(scse), 'base_instance': base_inst[0], 'base_instance_left': base_inst[1], 'drv_reads': drv_reads(binds, fm), 'tf': job.get('tf'), **fa,
+            'notes': res['notes'], 'vs_pad': pad, 'mesh': res.get('mesh'), 'ps_prim': prim, 'caps_dropped': dropped, 'caps_added': added, 'precise': n_precise, 'hmma_lds': hmma, 'ubo_tables': ubo_tables, 'shuffle_cse': list(scse), 'base_instance': base_inst[0], 'base_instance_left': base_inst[1], 'drv_reads': drv_reads(binds, fm), 'tf': job.get('tf'), **fa,
             'mesh_fallback': mesh_fallback, 'raw': raw, 'render_scale': rscale, 'mesh_defer': defer,
             'bindings': [{kk: v for kk, v in e.items() if kk not in ('id', 'tbind', 'index')} for e in binds]}
+    if tex_pool: refl['tex_pool'] = tex_pool   # (only then: the records of a shader that fits stay as they were)
     loose = os.environ.get('DMSH_VK_LOOSE') == '1'
     return 'ok', '', (refl, [(variant, len(data), *pack_module(data), data if loose else None) for variant, data in mods])   # compressed here, in parallel
 
@@ -1102,7 +1165,8 @@ kinds = collections.Counter(KIND[b['kind']] + (('+' + KIND[b['skind']]) if b.get
 print('binding kinds: ' + ', '.join(f'{k.lower()} {n}' for k, n in kinds.most_common()))
 mx = collections.defaultdict(int)
 for x in okr: mx[x['stage']] = max(mx[x['stage']], sum(1 for b in x['bindings'] if b['set'] == VK['SET_DRAW']))
-print('most set-0 bindings in one shader: ' + ', '.join(f'{s} {n}' for s, n in sorted(mx.items())) + f' (range {VK["STAGE_BINDINGS"]} a stage)')
+print('most set-0 bindings in one shader: ' + ', '.join(f'{s} {n}' for s, n in sorted(mx.items())) + f' (range {VK["STAGE_BINDINGS"]} a stage)' +
+      f"; uniform-buffer textures read through the pools to fit the range: {sum(x.get('tex_pool') or 0 for x in okr)} in {sum(1 for x in okr if x.get('tex_pool'))} shaders")
 noreg = [x for x in okr if any(b['flags'] & VK['BF_NOSLOT'] for b in x['bindings'])]
 unk = [x for x in okr if any(b['kind'] == abi.KIND_UNKNOWN or b.get('skind') == abi.KIND_UNKNOWN for b in x['bindings'])]
 print(f'shaders with a binding whose slot was not decoded {len(noreg)}, with an unrecognized binding kind {len(unk)}')
