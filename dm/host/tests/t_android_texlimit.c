@@ -100,7 +100,9 @@ int main(void) {
     vktl_in p2 = p0; p2.psi_some10 = 40.0;
     CHECK(vktl_limit(&p2) == 2 * GIB - 2 * GIB / 8, "stalling hard: an eighth back (%llu MiB)", (unsigned long long)(vktl_limit(&p2) >> 20));
     vktl_in p3 = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = 300 * MIB, .psi_some10 = 40.0};
-    CHECK(vktl_limit(&p3) == VKTL_FLOOR, "pressure never goes under the floor");
+    CHECK(vktl_limit(&p3) == VKTL_HIGH_RAM_FLOOR, "12 GB RAM with >= 1000 MiB available keeps >= 1280 MiB floor under pressure (%llu MiB)", (unsigned long long)(vktl_limit(&p3) >> 20));
+    vktl_in p3_lo = {.mem_total = 8 * GIB, .mem_avail = 4 * GIB, .img_bytes = 300 * MIB, .psi_some10 = 40.0};
+    CHECK(vktl_limit(&p3_lo) == VKTL_FLOOR, "< 10 GiB device shrinks to 512 MiB floor under pressure");
     vktl_in p4 = p0; p4.psi_some10 = -1;
     CHECK(vktl_limit(&p4) == vktl_limit(&p0) && vktl_limit(&p4) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "pressure not known: the RAM rule");
     vktl_in p6 = p0; p6.psi_some10 = 0; CHECK(vktl_limit(&p6) == vktl_limit(&p0), "no pressure: the RAM rule");
@@ -115,11 +117,26 @@ int main(void) {
     // the budget rule and pressure: the smaller wins too
     vktl_in pb = p0; pb.heap_budget = 6 * GIB; pb.heap_usage = 4 * GIB; pb.psi_some10 = VKTL_PSI_HOLD;   // budget share 6 - 6/16 - 2 = 3.625 GiB, over the 2 GiB held
     CHECK(vktl_limit(&pb) == 2 * GIB, "the budget's share over the images: pressure holds them");
-    // under pressure an eighth back at each update: repeated prunes walk the cache down to the floor and stop there
+    // under pressure an eighth back at each update: repeated prunes walk the cache down to the device floor and stop there
     uint64_t imgs = 2 * GIB; int steps = 0;
     for (; steps < 64; steps++) { vktl_in s = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = imgs, .psi_some10 = 30.0}; uint64_t l = vktl_limit(&s);
                                   if (l >= imgs) break; imgs = vktl_target(l); }
-    CHECK(imgs <= VKTL_FLOOR && imgs > VKTL_FLOOR / 2 && steps < 64, "shrinking ends at the floor (%llu MiB after %d updates)", (unsigned long long)(imgs >> 20), steps);
+    CHECK(imgs <= VKTL_HIGH_RAM_FLOOR && imgs > VKTL_HIGH_RAM_FLOOR / 2 && steps < 64, "12 GB shrinking ends at 1280 MiB floor (%llu MiB after %d updates)", (unsigned long long)(imgs >> 20), steps);
+
+    // 12 GB RAM thrash fix: MemAvailable 1200-1600 MiB stays >= 1280 MiB, hysteresis holds 1280 MiB down to 900 MiB, and scales down gracefully only below 900 MiB
+    {
+        vktl_in t12 = {.mem_total = 11 * GIB, .mem_avail = 1200 * MIB, .img_bytes = 600 * MIB, .psi_some10 = 25.0, .high_floor = 1};
+        CHECK(vktl_limit(&t12) == VKTL_HIGH_RAM_FLOOR, "12 GB phone at 1200 MiB avail stays >= 1280 MiB (%llu MiB)", (unsigned long long)(vktl_limit(&t12) >> 20));
+        CHECK(!vktl_ram_short(&t12), "12 GB phone at 1200 MiB avail is not ram_short");
+        int hf = 0;
+        hf = vktl_high_floor_step(hf, 11 * GIB, 1200 * MIB); CHECK(hf == 1, "high floor latches at >= 1000 MiB");
+        hf = vktl_high_floor_step(hf, 11 * GIB, 950 * MIB); CHECK(hf == 1 && vktl_floor_for(11 * GIB, 950 * MIB, hf) == VKTL_HIGH_RAM_FLOOR, "hysteresis holds 1280 MiB floor at 950 MiB");
+        hf = vktl_high_floor_step(hf, 11 * GIB, 850 * MIB); CHECK(hf == 0, "hysteresis releases below 900 MiB");
+        uint64_t f850 = vktl_floor_for(11 * GIB, 850 * MIB, hf), f512 = vktl_floor_for(11 * GIB, 512 * MIB, hf);
+        CHECK(f850 < VKTL_HIGH_RAM_FLOOR && f850 > VKTL_FLOOR && f512 == VKTL_FLOOR, "graceful scale-down below 900 MiB (%llu MiB at 850, %llu MiB at 512)", (unsigned long long)(f850 >> 20), (unsigned long long)(f512 >> 20));
+        CHECK(vktl_hysteresis_limit(1500 * MIB, 1460 * MIB, VKTL_HIGH_RAM_FLOOR) == 1500 * MIB, "hysteresis suppresses < 64 MiB jitter");
+        CHECK(vktl_hysteresis_limit(1500 * MIB, 1380 * MIB, VKTL_HIGH_RAM_FLOOR) == 1380 * MIB, "hysteresis accepts >= 64 MiB drop");
+    }
 
     // candidates
     CHECK(!vktl_evictable(100, 100, 0, 0, 0, 0), "used this frame: kept");

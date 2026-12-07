@@ -14,6 +14,11 @@
 enum { VKTL_KEEP_FRAMES = 2,      // an image used in the current or the previous frame stays
        VKTL_GPU_FRAMES = 120 };   // an image whose content is only the GPU's (rendered, not uploaded) stays this long unused, and goes after every image that can be uploaded again
 #define VKTL_FLOOR (512 * VKTL_MIB)
+#define VKTL_HIGH_RAM_MIN (10ull * 1024 * VKTL_MIB)
+#define VKTL_HIGH_RAM_FLOOR (1280ull * VKTL_MIB)
+#define VKTL_HIGH_AVAIL_HI (1000ull * VKTL_MIB)
+#define VKTL_HIGH_AVAIL_LO (900ull * VKTL_MIB)
+#define VKTL_HYST_MIN (64ull * VKTL_MIB)
 
 typedef struct {
     uint64_t mem_total, mem_avail;     // /proc/meminfo MemTotal and MemAvailable (0 = not known)
@@ -22,6 +27,7 @@ typedef struct {
     uint64_t heap_budget, heap_usage;  // VK_EXT_memory_budget for that heap (budget 0 = not available)
     uint64_t img_bytes;                // the cache's own image bytes now (part of mem_total - mem_avail and of heap_usage)
     double psi_some10;                 // /proc/pressure/memory "some avg10": the share of the last 10 s some task stalled on memory, in percent (<= 0 = none or not known)
+    int high_floor;                    // hysteresis latch: 1 when MemTotal >= 10 GiB crossed MemAvailable >= 1000 MiB and has not dropped below 900 MiB
 } vktl_in;
 
 static inline uint64_t vktl_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
@@ -38,15 +44,34 @@ static inline uint64_t vktl_reserve(uint64_t mem_total) {
     if (mem_total && mem_total <= 12 * 1024 * VKTL_MIB) return mem_total / 8;
     uint64_t r = mem_total / 32; return r < 512 * VKTL_MIB ? 512 * VKTL_MIB : r;
 }
+static inline int vktl_high_floor_step(int prev, uint64_t mem_total, uint64_t mem_avail) {
+    if (mem_total < VKTL_HIGH_RAM_MIN || !mem_avail) return 0;
+    if (mem_avail >= VKTL_HIGH_AVAIL_HI) return 1;
+    if (mem_avail < VKTL_HIGH_AVAIL_LO) return 0;
+    return prev != 0;
+}
+static inline uint64_t vktl_floor_for(uint64_t mem_total, uint64_t mem_avail, int high_active) {
+    if (mem_total < VKTL_HIGH_RAM_MIN || !mem_avail) return VKTL_FLOOR;
+    if (mem_avail >= VKTL_HIGH_AVAIL_HI) return VKTL_HIGH_RAM_FLOOR;
+    if (mem_avail >= VKTL_HIGH_AVAIL_LO) {
+        if (high_active) return VKTL_HIGH_RAM_FLOOR;
+        return VKTL_FLOOR + (VKTL_HIGH_RAM_FLOOR - VKTL_FLOOR) * (mem_avail - VKTL_FLOOR) / (VKTL_HIGH_AVAIL_HI - VKTL_FLOOR);
+    }
+    if (mem_avail <= VKTL_FLOOR) return VKTL_FLOOR;
+    return VKTL_FLOOR + (VKTL_HIGH_RAM_FLOOR - VKTL_FLOOR) * (mem_avail - VKTL_FLOOR) / (VKTL_HIGH_AVAIL_LO - VKTL_FLOOR);
+}
 // Memory pressure (Linux PSI): Android's lmkd kills the foreground game by how long tasks stall on memory, not by how much is free, so the cache follows it too.
 // From VKTL_PSI_HOLD percent of the last 10 s stalled the cache stops growing (the limit is what it holds: a new image evicts an old one); from VKTL_PSI_SHRINK it gives
 // an eighth back at each limit update, down to the floor. Images in use stay either way (vktl_evictable). The RAM rule's deficit (below) may already be lower: the smaller wins
 #define VKTL_PSI_HOLD 5.0
 #define VKTL_PSI_SHRINK 15.0
-static inline uint64_t vktl_pressure_limit(uint64_t lim, uint64_t img_bytes, double psi_some10) {
+static inline uint64_t vktl_pressure_limit_floor(uint64_t lim, uint64_t img_bytes, double psi_some10, uint64_t floor) {
     if (psi_some10 >= VKTL_PSI_SHRINK) { uint64_t l = img_bytes - img_bytes / 8; if (l < lim) lim = l; }
     else if (psi_some10 >= VKTL_PSI_HOLD) { if (img_bytes < lim) lim = img_bytes; }
-    return lim < VKTL_FLOOR ? VKTL_FLOOR : lim;
+    return lim < floor ? floor : lim;
+}
+static inline uint64_t vktl_pressure_limit(uint64_t lim, uint64_t img_bytes, double psi_some10) {
+    return vktl_pressure_limit_floor(lim, img_bytes, psi_some10, VKTL_FLOOR);
 }
 // Memory pressure where the app may not read /proc/pressure/memory (Android's SELinux denies it to apps on some phones: the POCO F7 Ultra): the process's own major
 // faults stand in for it. There the RAM rule above is blind: Android's compressed swap (zram) keeps MemAvailable above the reserve by swapping the game's own memory out,
@@ -83,9 +108,17 @@ static inline uint64_t vktl_limit(const vktl_in *in) {
         uint64_t swap_def = vktl_swap_deficit(in->swap_total, in->swap_free);
         if (swap_def) lim = vktl_sub(lim, swap_def);
     }
-    if (lim == UINT64_MAX || lim < VKTL_FLOOR) lim = VKTL_FLOOR;
-    if (in->psi_some10 > 0) lim = vktl_pressure_limit(lim, in->img_bytes, in->psi_some10);
+    uint64_t floor = vktl_floor_for(in->mem_total, in->mem_avail, in->high_floor);
+    if (lim == UINT64_MAX || lim < floor) lim = floor;
+    if (in->psi_some10 > 0) lim = vktl_pressure_limit_floor(lim, in->img_bytes, in->psi_some10, floor);
     return lim;
+}
+static inline uint64_t vktl_hysteresis_limit(uint64_t prev_lim, uint64_t new_lim, uint64_t floor) {
+    if (new_lim < floor) new_lim = floor;
+    if (!prev_lim || prev_lim < floor) return new_lim;
+    uint64_t diff = prev_lim > new_lim ? prev_lim - new_lim : new_lim - prev_lim;
+    if (diff < VKTL_HYST_MIN && diff < prev_lim / 16) return prev_lim;
+    return new_lim;
 }
 // Prune down to this once over the limit (a margin, so one new image does not start another prune)
 static inline uint64_t vktl_target(uint64_t limit) { return limit - limit / 16; }
@@ -149,7 +182,9 @@ static inline int vktl_churn_remade(vktl_churn *c, uint64_t frame) {
 // usage past its budget: vktl_ram_short)
 static inline int vktl_churn_holding(const vktl_churn *c, uint64_t frame, double psi_some10, int ram_short) { return frame < c->hold_until && psi_some10 < VKTL_PSI_HOLD && !ram_short; }
 static inline int vktl_ram_short(const vktl_in *in) {
-    return (in->mem_total && in->mem_avail && in->mem_avail < vktl_reserve(in->mem_total)) || (in->heap_budget && in->heap_usage > in->heap_budget);
+    uint64_t res = vktl_reserve(in->mem_total);
+    if (in->mem_total >= VKTL_HIGH_RAM_MIN && res > VKTL_HIGH_AVAIL_LO) res = VKTL_HIGH_AVAIL_LO;
+    return (in->mem_total && in->mem_avail && in->mem_avail < res) || (in->heap_budget && in->heap_usage > in->heap_budget);
 }
 enum { VKTL_RECENT = 4096 };   // a power of two
 typedef struct { uint64_t key[VKTL_RECENT], frame[VKTL_RECENT]; } vktl_recent;

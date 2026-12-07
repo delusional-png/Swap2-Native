@@ -207,11 +207,23 @@ android {
         if (nxLive) live { storeFile file(signStore); storePassword signPass; keyAlias signAlias; keyPassword signPass }
     }
     buildTypes {
-        debug { jniDebuggable true }
+        debug {
+            jniDebuggable true
+            externalNativeBuild {
+                cmake {
+                    arguments '-DNX_SD8G3_OPT=OFF'
+                }
+            }
+        }
         release {
             minifyEnabled false
             debuggable !nxLive       // bring-up builds: run-as and the app's files stay reachable over adb; the release is not debuggable
             signingConfig nxLive ? signingConfigs.live : signingConfigs.debug
+            externalNativeBuild {
+                cmake {
+                    arguments '-DNX_SD8G3_OPT=ON'
+                }
+            }
         }
     }
     externalNativeBuild {

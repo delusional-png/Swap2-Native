@@ -337,9 +337,21 @@ typedef struct vka_img {
     uint32_t nsamp, novl; uint64_t ovl[4];
     uint32_t smap_n;         // its entries in the serial map (vka_smap.h, kept by vksm_put / vksm_del_ent): map_del_im's scan stops at the last, count_im reads it
     uint8_t cold_hinted;     // 1 once MADV_PAGEOUT/MADV_COLD was issued for this image's cold uploaded guest storage; cleared on touch or re-upload
+    // A level child (vka_tex.c level_child, Banana Native a83d73a6): a texture whose storage is levels lvk.. of par's (nvn_tex_level_of), seen through par's image
+    struct vka_img *par; uint32_t lvk, nkids;
+    uint64_t gpu_write_seq;  // monotonic sequence of GPU writes (vka_tex.c DM_VK_OVERLAP_SYNC), for overlapping storage sync/supersede
+    uint8_t ovl_dirty;       // an overlapping compatible GPU-written image was written more recently: copy before read (vka_tex_sync_overlap)
+    uint8_t pfb_eager;       // created solely by POOL_FB blind-eager fallback (write_tex): subject to g_pfb_eager_bytes cap and eviction
+    uint64_t pfb_eager_bytes;
 } vka_img;
-// Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it
-static inline int vka_img_lv(const vka_img *im, uint32_t *lv) { if (*lv < im->base) return 0; *lv -= im->base; return *lv < im->levels; }
+// Texture level lv as a level of im (a sparse texture's image starts at level im->base; a level child adds im->lvk): 0 when the image does not hold it
+static inline int vka_img_lv(const vka_img *im, uint32_t *lv) {
+    if (*lv < im->base) return 0;
+    *lv -= im->base;
+    if (*lv >= im->levels - im->lvk) return 0;
+    *lv += im->lvk;
+    return 1;
+}
 // The layers a render target view of level lv can name: a 3D texture's slices at that level (drawn into through 2D / 2D-array views, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT), else the array layers
 static inline uint32_t vka_img_slices(const vka_img *im, uint32_t lv) { return im->d.target == NVN_TEXTURE_TARGET_3D ? (im->depth >> lv ? im->depth >> lv : 1) : im->layers; }
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb);   // the texture's image, made (and filled from guest memory, or cleared) on first use in cb; NULL = no image
@@ -358,6 +370,7 @@ void vka_img_written_at(vka_img *im, const char *file, int line);
 // Before a write is recorded into im (an attachment, a clear, a copy destination, a storage image): a zero-shared image gets memory of its own, cleared (vka_tex.c img_own).
 // Call it before taking a view of im for the write. Any thread that records (takes the table lock); no render pass may be open in cb unless upload batches are on
 void vka_tex_own(vka_img *im, VkCommandBuffer cb);
+void vka_tex_sync_overlap(vka_img *im, VkCommandBuffer cb);   // sync any newer overlapping compatible GPU-written image into im before reading/copying im
 void vka_tex_big_stats(char *b, size_t n);           // the largest images the GPU has not written, with what sampled them and what lies over their storage (DM_VK_BIGIMG_MB)
 int vka_rp_is_open(void);                            // a render pass is open in the replay's command buffer (vka_draw.c)
 void vka_tex_writeback(VkCommandBuffer cb);   // mtl_sub_commit, after the last pass
@@ -439,6 +452,7 @@ int vka_tex_id_pending(int id);                     // texture ID id is register
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO)
 VkImageView vka_tex_id_view_samp_rec(int id, int sid, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // the same through sampler ID sid (0: not known), whose pinned level a view of the pass's own target follows (vka_tex.c fb_view_levels)
 int vka_tex_id_pending_rec(int id, uint8_t dim);
+int vka_tex_id_ovl_pending(int id);                // texture ID id's image has a pending overlapping GPU-write sync (a draw ends its pass first)
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
 int vka_tex_id_int_class(int id, uint8_t *spv_fmt);   // texture ID id's integer class as a storage or sampled image (1 uint, 2 sint; 0 float, depth or none) and its storage view's SPIR-V Image Format (0 none)
 VkSampler vka_samp_id_rec(int id, int iv);

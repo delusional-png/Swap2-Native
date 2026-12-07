@@ -68,7 +68,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "DM_VK_CHUNK", "DM_VK_PASS_CLEARS", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL", "DM_VK_AFF_ENC", "DM_VK_AFF_AUTO", "DM_VK_AFF_MID_FIRST",
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_BLEND_COPY", "DM_VK_FB_PIN", "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
                                      "DM_VK_NDSR", "DM_VK_NDSR_INPUT", "DM_VK_NDSR_MAP", "DM_VK_NDSR_LOG", "DM_VK_PRESENT_NEAREST", "DM_VK_STRETCH",
-                                     "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", "DM_VK_POOL_FB_BLIND_EAGER", "DM_VK_POOL_FB_DEAD", "DM_VK_PRUNE_RETIRED", "DM_VK_PRUNE_DRY", "DM_VK_IMG_IDLE", "DM_VK_IMG_CHURN", "DM_VK_DS_PASS", "DM_VK_DISPATCH_ORDER", "DM_VK_BAR_NARROW",
+                                     "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", "DM_VK_POOL_FB_BLIND_EAGER", "DM_VK_POOL_FB_DEAD", "DM_VK_POOL_FB_EAGER_CAP_MB", "DM_VK_OVERLAP_SYNC", "DM_VK_LEVEL_SHARE", "DM_VK_PRUNE_RETIRED", "DM_VK_PRUNE_DRY", "DM_VK_IMG_IDLE", "DM_VK_IMG_CHURN", "DM_VK_DS_PASS", "DM_VK_DISPATCH_ORDER", "DM_VK_BAR_NARROW",
                                      "DM_VK_RP_SCOPE", "DM_VK_RP_SCOPE_NARROW", "DM_VK_BAR_DEDUP", "DM_VK_MESH_GUEST_BAR", "DM_VK_POOL_SLOT_DEDUP", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
