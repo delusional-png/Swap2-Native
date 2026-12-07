@@ -764,7 +764,7 @@ def ubo_handle_tables(m, specs):
     loaded and the loads used by image instructions is left as it is. → the number of arrays rewritten"""
     if not specs: return 0
     OP_IADD_, OP_SHR, OP_SHL, OP_OR, OP_AND, OP_PHI, OP_CALL_ = 128, 194, 196, 197, 199, 245, 57
-    DEC_ARRAY_STRIDE, DEC_OFFSET = 6, 35
+    DEC_ARRAY_STRIDE, DEC_OFFSET, DEC_NONUNIFORM = 6, 35, 5300
     users = collections.defaultdict(list)   # id → indices of the instructions in function bodies that take it as an operand
     body = False
     for k, x in enumerate(m.ins):
@@ -876,18 +876,20 @@ def ubo_handle_tables(m, specs):
         r5, i5 = ins_of(OP_BITCAST, u32, r4); code.append(i5); return r5
     f0 = next(k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION)
     drop, at_load, before = set(), {}, collections.defaultdict(list)
+    gone, dead, body_decos = set(plans), set(plans), []
     for var, (sp, elem, img, single) in plans.items():
         tv, tpt = pools[img, POOL_TEX_LEN]
         combined = m.op(elem) == OP_TYPE_SAMPLED_IMAGE
-        if single: sites = [(None, [k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_LOAD and x[3] == var])]
+        if single: sites = [(None, None, [k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_LOAD and x[3] == var])]
         else:
             sites = []
             for k_ac in [k for k, x in enumerate(m.ins) if len(x) == 5 and x[0] & 0xffff in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and x[3] == var]:
-                drop.add(k_ac)
-                sites.append((m.ins[k_ac][4], [k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_LOAD and x[3] == m.ins[k_ac][2]]))
-        for idx, lds in sites:
+                drop.add(k_ac); ac_id = m.ins[k_ac][2]; dead.add(ac_id)
+                sites.append((ac_id, m.ins[k_ac][4], [k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_LOAD and x[3] == ac_id]))
+        for ac_id, idx, lds in sites:
             for k_ld in lds:
                 ld = m.ins[k_ld]; code = []
+                nu = (ac_id is not None and DEC_NONUNIFORM in m.decos.get(ac_id, {})) or DEC_NONUNIFORM in m.decos.get(ld[2], {})
                 if single: h = word_at(code, sp['prefix'], sp['slot'], sp['off'])
                 else:
                     ity = rtype.get(idx, u32)
@@ -901,28 +903,35 @@ def ubo_handle_tables(m, specs):
                     h2 = word_at(code, sp['prefix'], s[0], s[1])
                     h, i6 = ins_of(OP_OR, u32, h, h2); code.append(i6)
                 tid, i7 = ins_of(OP_AND, u32, h, c(0xfffff)); pi, i8 = ins_of(OP_ACCESS_CHAIN, tpt, tv, tid); code += [i7, i8]
+                if nu: body_decos.append([3 << 16 | OP_DECORATE, pi, DEC_NONUNIFORM])
                 if not combined:
+                    if nu and DEC_NONUNIFORM not in m.decos.get(ld[2], {}): body_decos.append([3 << 16 | OP_DECORATE, ld[2], DEC_NONUNIFORM])
                     code.append([4 << 16 | OP_LOAD, img, ld[2], pi]); at_load[k_ld] = code; continue
+                dead.add(ld[2])
                 im, i9 = ins_of(OP_LOAD, img, pi); code.append(i9)
                 if isinstance(s, tuple) and s[0] == 'id': sid = c(s[1])
                 else: sid, i10 = ins_of(OP_SHR, u32, h, c(20)); code.append(i10)
                 sv, spt = pools[smp_t, POOL_SAMP_LEN]
                 ps_, i11 = ins_of(OP_ACCESS_CHAIN, spt, sv, sid); sm, i12 = ins_of(OP_LOAD, smp_t, ps_); code += [i11, i12]
+                if nu: body_decos.extend([[3 << 16 | OP_DECORATE, d, DEC_NONUNIFORM] for d in (im, ps_, sm)])
                 at_load[k_ld] = code
                 for kc in sorted({k for k in range(f0, len(m.ins)) if k != k_ld and ld[2] in _id_words(m.ins[k])}):   # a sampled image made right before each use
                     r, i13 = ins_of(OP_SAMPLED_IMAGE, elem, im, sm)
+                    if nu: body_decos.append([3 << 16 | OP_DECORATE, r, DEC_NONUNIFORM])
                     x = m.ins[kc]; xo = x[0] & 0xffff
                     x[1:] = [r if v == ld[2] and not _literal_word(xo, j) else v for j, v in enumerate(x[1:], 1)]
                     before[kc].append(i13)
-    gone = set(plans)
     out = []
     for k, x in enumerate(m.ins):
         op = x[0] & 0xffff
-        if k in drop or (op == OP_VARIABLE and len(x) > 2 and x[2] in gone) or (op in (OP_NAME, OP_DECORATE) and x[1] in gone): continue
+        if k in drop or (op == OP_VARIABLE and len(x) > 2 and x[2] in gone) or (op in (OP_NAME, OP_DECORATE) and x[1] in dead): continue
         if op == OP_ENTRY_POINT and gone & set(x[3:]):
             _, n = string_at(x, 3); x = x[:n] + [v for v in x[n:] if v not in gone]; x[0] = len(x) << 16 | OP_ENTRY_POINT
         out += before.get(k, [])
         out += at_load[k] if k in at_load else [x]
+    if body_decos:
+        at = max(k for k, x in enumerate(out) if x[0] & 0xffff in (OP_DECORATE, OP_MEMBER_DECORATE)) + 1
+        out[at:at] = body_decos
     m.ins = out
     m.index()
     return len(plans)

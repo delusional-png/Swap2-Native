@@ -98,6 +98,15 @@ SINGLE = COMBINED.replace('"fp_tcube_cb12_0"', '"fp_t2d_cb12_8"').replace('Cube 
     .replace('          %p = OpAccessChain %psi %arr %i5\n          %s = OpLoad %si %p', '          %s = OpLoad %si %arr')
 # the same texture's load also copied: left as it is
 SINGLE_COPY = SINGLE.replace('          %s = OpLoad %si %arr', '          %s = OpLoad %si %arr\n         %cp = OpCopyObject %si %s')
+# non-uniform indexing on the array's access chain and load (vk_android_build.py ANSWERS nonuniform_index): dropped IDs must not leave dangling NonUniform decorations,
+# and the replacement pool access chains / loads / OpSampledImage carry NonUniform instead
+NONUNIFORM = COMBINED.replace(
+    '               OpMemoryModel',
+    '               OpCapability ShaderNonUniform\n               OpCapability SampledImageArrayNonUniformIndexing\n               OpExtension "SPV_EXT_descriptor_indexing"\n               OpMemoryModel',
+).replace(
+    '               OpDecorate %arr Binding 5',
+    '               OpDecorate %arr Binding 5\n               OpDecorate %p NonUniform\n               OpDecorate %s NonUniform',
+)
 
 
 def assemble(d, text):
@@ -225,6 +234,26 @@ class UboHandleTables(unittest.TestCase):
             tex = by_name(m)['fp_t2d_cb12_8']
             self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: {'prefix': 'fp', 'slot': 9, 'off': 32, 'samp': None}}), 0)
             self.assertIn('fp_t2d_cb12_8', by_name(m))
+
+    def test_nonuniform_decorations_dropped_and_propagated(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); m = assemble(d, NONUNIFORM)
+            arr = by_name(m)['fp_tcube_cb12_0']
+            p_id = next(x[2] for x in m.ins if x[0] & 0xffff == spv.OP_ACCESS_CHAIN and x[3] == arr['id'])
+            s_id = next(x[2] for x in m.ins if x[0] & 0xffff == spv.OP_LOAD and x[3] == p_id)
+            self.assertIn(5300, m.decos.get(p_id, {}))
+            self.assertIn(5300, m.decos.get(s_id, {}))
+            self.assertEqual(spv.ubo_handle_tables(m, {arr['id']: {'prefix': 'fp', 'slot': 9, 'off': 0, 'samp': None}}), 1)
+            validate(self, d, m)
+            self.assertNotIn(p_id, m.decos)
+            self.assertNotIn(s_id, m.decos)
+            pool_vars = {r['id'] for n, r in by_name(m).items() if n.endswith(spv.POOL_VAR_SUFFIX)}
+            pool_acs = [x[2] for x in m.ins if x[0] & 0xffff == spv.OP_ACCESS_CHAIN and x[3] in pool_vars]
+            pool_lds = [x[2] for x in m.ins if x[0] & 0xffff == spv.OP_LOAD and x[3] in pool_acs]
+            sampled_imgs = [x[2] for x in m.ins if x[0] & 0xffff == spv.OP_SAMPLED_IMAGE]
+            self.assertEqual((len(pool_acs), len(pool_lds), len(sampled_imgs)), (2, 2, 1))
+            for i in pool_acs + pool_lds + sampled_imgs:
+                self.assertIn(5300, m.decos.get(i, {}))
 
 
 if __name__ == '__main__':
