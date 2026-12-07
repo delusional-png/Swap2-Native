@@ -570,8 +570,18 @@ public final class PackService extends Service {
         }
         int workers = Math.max(1, Runtime.getRuntime().availableProcessors() - 2);
         PackEngine.setenv("DM_GAME", j.titleId());
-        File userProfiles = Profile.userDir();   // a game whose profile is not built into the APK: the tools find it there (dm/games/game.py DM_GAMES_DIR)
-        if (userProfiles.isDirectory()) PackEngine.setenv("DM_GAMES_DIR", userProfiles.getPath());
+        File userProfiles = Profile.userDir();   // external profiles (overrides or games not built into the APK): searched before dm/games (DM_GAMES_FIRST=1)
+        if (userProfiles.isDirectory()) {
+            PackEngine.setenv("DM_GAMES_DIR", userProfiles.getPath());
+            PackEngine.setenv("DM_GAMES_FIRST", "1");
+            File extProfile = new File(userProfiles, j.titleId());
+            if (new File(extProfile, "game.tsv").isFile()) {
+                Log.i(TAG, s + ": external override profile active for " + j.titleId() + " (" + extProfile + ")");
+            }
+        } else {
+            PackEngine.setenv("DM_GAMES_DIR", "");
+            PackEngine.setenv("DM_GAMES_FIRST", "");
+        }
         // The mods folder (<Switch2>/Mods/<title ID>/<mod>/exefs/<build ID>.ips|.pchtxt; an older mods/ while it is there: ExefsMods.root): the rewrite applies a module's exefs patches before rewriting it, and its key names
         // them (pack_android.py --mods, PackCheck.mods); a folder that is not there means no mods
         PackEngine.setenv("DM_MODS_DIR", PackCheck.modsRoot().getPath());
@@ -677,7 +687,8 @@ public final class PackService extends Service {
         if (engine.simulated()) return null;
         File have = new File(split, "shader_map.tsv");
         try {
-            File want = new File(PackNative.repo(), "dm/games/" + j.titleId() + "/shader_map.tsv");
+            File extMap = new File(Profile.userDir(), j.titleId() + "/shader_map.tsv");
+            File want = extMap.isFile() ? extMap : new File(PackNative.repo(), "dm/games/" + j.titleId() + "/shader_map.tsv");
             if (java.util.Arrays.equals(Files.readAllBytes(want.toPath()), Files.readAllBytes(have.toPath()))) return null;
         } catch (IOException | RuntimeException | UnsatisfiedLinkError e) {
             return "cannot compare the dump's shaders with the app's list: " + e.getMessage();

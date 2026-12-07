@@ -274,6 +274,10 @@ final class PackCheck {
         id.append('|').append(ExefsMods.stamp(modsRoot(), p.titleId));
         File gt = new File(p.dir, "game.tsv");   // the pack's copy: an earlier formula's key may have been made with it (RewriteKey)
         id.append('|').append(gt.length()).append(':').append(gt.lastModified());
+        File extDir = new File(Profile.userDir(), p.titleId);
+        File extGt = new File(extDir, "game.tsv"), extPatches = new File(extDir, "patches.py");
+        id.append('|').append(extGt.length()).append(':').append(extGt.lastModified())
+                .append(':').append(extPatches.length()).append(':').append(extPatches.lastModified());
         synchronized (codeCache) {
             if (codeCache.containsKey(id.toString())) return codeCache.get(id.toString());
         }
@@ -286,6 +290,17 @@ final class PackCheck {
         Map<String, byte[]> t = tools(c);
         if (t == null) return null;
         String gd = "dm/games/" + p.titleId + "/";
+        File extDir = new File(Profile.userDir(), p.titleId);
+        File extGt = new File(extDir, "game.tsv"), extPatches = new File(extDir, "patches.py");
+        if (extGt.isFile() || extPatches.isFile()) {
+            t = new HashMap<>(t);
+            try {
+                if (extGt.isFile()) t.put(gd + "game.tsv", Files.readAllBytes(extGt.toPath()));
+                if (extPatches.isFile()) t.put(gd + "patches.py", Files.readAllBytes(extPatches.toPath()));
+            } catch (IOException e) {
+                return null;
+            }
+        }
         if (!t.containsKey(gd + "game.tsv")) return null;   // the APK carries the profiles of its own games only: another game's pack is not this APK's to judge
         byte[] packGt = null;   // the game.tsv the pack was made with (pack_android.py copies it after the rewrite): an earlier formula's key counts with it (RewriteKey)
         File gtf = new File(p.dir, "game.tsv");

@@ -16,8 +16,8 @@ import java.util.Map;
  * src/main/cpp/CMakeLists.txt), and what the launcher needs of it comes from build.gradle as BuildConfig.NX_PROFILES: one line per game, tab-separated: title ID,
  * name, the shader count Prepare translates, the shader inputs digest, the builds (game.tsv build rows, "version module=build ID …", ';' between builds), and, when the APK has them, the readiness rows (the profile's readiness.tsv: "level|fact|min|what", ';' between rows: Readiness.parseReqs), its status row (playable or bring-up; dm/games/README.md "Readiness rows"), the shader delta rows (vk_delta.tsv's "from" rows: "version=count", ',' between them), its "stamp" rows ("version:old SHA-256:new SHA-256", ';' between them), what Game resolution sets (resolutionEnv), the NDSR input encoding when the shader map has agl's NDSR networks (the Upscaler option, ndsrEnv) and the Scene resolution's palette scale (scene_scale_palette: sceneScale), then the frame hold (fps_hold) and the first release date (release: the library's sort).
  * Swap2-Native: one host runs every game (the profile comes with the pack), so a game whose profile is not built in runs from a profile folder in
- * /sdcard/Switch2/profiles/&lt;title ID&gt;/ (game.tsv and its tables, as in dm/games: {@link #userDir}), read here and handed to the packer (DM_GAMES_DIR). A built-in
- * profile wins over a folder of the same title ID. A game with neither cannot run: the launcher says so instead of starting it.
+ * /sdcard/Switch2/profiles/&lt;title ID&gt;/ (game.tsv and its tables, as in dm/games: {@link #userDir}), read here and handed to the packer (DM_GAMES_DIR). An external
+ * profile folder of the same title ID overrides the built-in profile. A game with neither cannot run: the launcher says so instead of starting it.
  * No Android classes: the JVM test (android/app/src/jvmtest) runs it on the Mac.
  */
 final class Profile {
@@ -205,15 +205,21 @@ final class Profile {
     static volatile String cacheChain;   // and the shader chain its delta manifests must be of (BuildConfig.NX_DMSH_VK_CHAIN, set with it)
 
 
-    /** The games this APK runs: its built-in profiles in build.gradle's order (the first is the default), then the profile folders of {@link #userDir} */
+    /** The games this APK runs: its built-in profiles in build.gradle's order (the first is the default), with profile folders of {@link #userDir} overriding built-in entries of the same title ID or appended */
     static synchronized List<Profile> all() {
         if (all == null) {
             List<Profile> l = new ArrayList<>(parse(BuildConfig.NX_PROFILES));
             if (cache != null) for (String line : ProfileFetch.apply(cache, l, cacheChain)) System.err.println(line);   // logcat: System.err
-            for (Profile u : user(userDir())) {
-                boolean built = false;
-                for (Profile p : l) built |= p.titleId.equals(u.titleId);
-                if (!built) l.add(u);
+            File udir = userDir();
+            for (Profile u : user(udir)) {
+                int built = -1;
+                for (int i = 0; i < l.size(); i++) if (l.get(i).titleId.equals(u.titleId)) { built = i; break; }
+                if (built >= 0) {
+                    l.set(built, u);
+                    System.err.println("profiles: " + u.titleId + ": external override active (" + new File(udir, u.titleId) + ")");
+                } else {
+                    l.add(u);
+                }
             }
             all = Collections.unmodifiableList(l);
         }
