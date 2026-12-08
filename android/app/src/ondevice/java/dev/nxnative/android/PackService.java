@@ -302,6 +302,8 @@ public final class PackService extends Service {
                 j.resetChainSteps();
                 Job.deleteTree(new File(j.dir(), "xlate"));
                 Job.deleteTree(new File(j.dir(), "lib"));
+            } else {
+                j.syncApkMetadata();
             }
             j.state("running", null, null);
             save(j, true);
@@ -818,6 +820,18 @@ public final class PackService extends Service {
         return new PhaseResult(0, phaseTotal);
     }
 
+    private static long countAbsentShaders(String absentPath) throws IOException {
+        if (absentPath == null || absentPath.isEmpty()) return 0L;
+        File f = new File(absentPath);
+        if (!f.isFile()) return 0L;
+        long count = 0L;
+        for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) count++;
+        }
+        return count;
+    }
+
     private int runShardedShaders(Job j, int i, String[] argv, File logs, File mainLog, File xlate, File vkWork) throws IOException {
         PackNative.repo();
         File[] stale = xlate.listFiles((dir, name) -> name.endsWith(".tmp"));
@@ -832,7 +846,7 @@ public final class PackService extends Service {
         synchronized (PackEngine.ENV) {
             for (Map.Entry<String, String> e : PackEngine.ENV.entrySet()) baseEnv.putString(e.getKey(), e.getValue());
         }
-        long knownGrand = j.stepTotal(i) > 0 ? j.stepTotal(i) : j.shadersTotal();
+        long knownGrand = j.stepTotal(i) > 0 ? j.stepTotal(i) : Math.max(0L, j.shadersTotal() - countAbsentShaders(baseEnv.getString("DMSH_VK_ABSENT_FILE", "")));
         long[] lastWrittenDone = { 0 };
         appendLogLine(mainLog, "[pack] sharded shader build: " + nShards + " workers (phase 1: nonvs)\n");
         PhaseResult p1 = runShaderPhase("nonvs", nShards, argv, logs, mainLog, shardWorks, baseEnv, 0L, knownGrand, lastWrittenDone);

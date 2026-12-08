@@ -137,12 +137,26 @@ final class Job {
         }
     }
 
-    /** Whether the job's translated shaders came from another chain (or engine) than this APK's: then they are translated again */
+    /**
+     * Whether the job's translated shaders came from an incompatible chain or engine than this APK's: then they are translated again.
+     * {@code dmsh_vk_chain} already incorporates {@code dmsh_chain}, {@code xlate_source}, and {@code vk_android_*.py}, and only stays identical
+     * when {@code vk_android_same.tsv} explicitly marks the new tools compatible; checking {@code dmsh_chain} or {@code xlate_source} separately
+     * would defeat {@code vk_android_same.tsv} and wipe {@code xlate/}.
+     */
     synchronized boolean apkChanged() {
         JSONObject a = o.optJSONObject("apk"), b = apk();
         if (a == null) return true;
-        for (String k : new String[] {"engine", "dmsh_chain", "dmsh_vk_chain", "xlate_source"}) if (!b.optString(k).equals(a.optString(k))) return true;
+        for (String k : new String[] {"engine", "dmsh_vk_chain"}) if (!b.optString(k).equals(a.optString(k))) return true;
         return false;
+    }
+
+    /** Updates recorded APK metadata in {@code job.json} without wiping {@code xlate/} or resetting steps. */
+    synchronized void syncApkMetadata() {
+        try {
+            o.put("apk", apk());
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**
