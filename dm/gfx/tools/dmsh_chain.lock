@@ -2,8 +2,8 @@
 dmsh_xlate.dll	a85cf1f9531001a7
 Ryujinx.Graphics.Shader.dll	7341c320220dfc4f
 Ryujinx.Common.dll	c08a3afb8b6ebe8b
-xlate_source	75ed881e1d14062b
-xlate_inputs	21bed1172e7a8895
+xlate_source	061948428253e577
+xlate_inputs	02b639f510b06408
 spirv-cross	e37945d8e441d34d
 metal_macosx	Apple metal version 32023.922 (metalfe-32023.922.4)
 metal_iphoneos	Apple metal version 32023.922 (metalfe-32023.922.4)

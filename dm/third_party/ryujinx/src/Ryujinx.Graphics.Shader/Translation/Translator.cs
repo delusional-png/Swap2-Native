@@ -117,7 +117,11 @@ namespace Ryujinx.Graphics.Shader.Translation
                 header.OmapDepth,
                 gpuAccessor.QueryHostSupportsScaledVertexFormats(),
                 transformFeedbackVecMap,
-                transformFeedbackOutputs);
+                transformFeedbackOutputs)
+            {
+                OutputWords = header.OutputWords ?? System.Array.Empty<int>(),
+                PerPatchAttributeCount = header.PerPatchAttributeCount,
+            };
         }
 
         internal static TransformFeedbackOutput[] GetTransformFeedbackOutputs(IGpuAccessor gpuAccessor, out ulong transformFeedbackVecMap)

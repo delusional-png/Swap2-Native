@@ -157,9 +157,9 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
     memcpy(d + DMSH_C0_SAMPLE_TABLE, pos[l], DMSH_C0_SAMPLE_BYTES); memcpy(d + DMSH_C0_SAMPLE_INFO, info, sizeof info);
 }
 
-size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_SIZE : DMSH_DRV_SIZE; }
+size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS : DMSH_DRV_SIZE; }
 void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
-    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_SIZE); return; }
+    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS); return; }
     memset(d, 0, DMSH_DRV_SIZE);
     if (bank == 0) {
         int base = c0_ssbo_base(st);

@@ -10,6 +10,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     static class GlobalToStorage
     {
         private const int DriverReservedCb = 0;
+        private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
+
+        // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
+        private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && gtsContext.HostAddressBanks);
 
         enum LsMemoryType
         {
@@ -79,11 +83,31 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             private readonly Dictionary<LsKey, Dictionary<uint, SearchResult>> _sharedEntries;
             private readonly HelperFunctionManager _hfm;
 
-            public GtsContext(HelperFunctionManager hfm)
+            // nxnative: Ampere (NVN2) code, the only code with bindless constant buffers (TryUnwrapHandle)
+            public readonly bool Ampere;
+
+            // nxnative: the host binds storage buffers from bindless constant buffer handles and from the push constants (IGpuAccessor.QueryHostStorageHandles)
+            public readonly bool HostAddressBanks;
+
+            // nxnative: the raw vector load helpers by word count (TryGenerateRawStorageOp), kept apart from _entries, where a scalar load would find them
+            public readonly Dictionary<int, int> RawVectorFunctions = [];
+
+            public GtsContext(HelperFunctionManager hfm, bool ampere, bool hostAddressBanks)
             {
                 _entries = [];
                 _sharedEntries = new Dictionary<LsKey, Dictionary<uint, SearchResult>>();
                 _hfm = hfm;
+                Ampere = ampere;
+                HostAddressBanks = hostAddressBanks;
+            }
+
+            public int AddRawVectorFunction(int count, Function function)
+            {
+                int functionId = _hfm.AddFunction(function);
+
+                RawVectorFunctions[count] = functionId;
+
+                return functionId;
             }
 
             public int AddFunction(Operation baseOp, bool isMultiTarget, IReadOnlyList<uint> targetCbs, Function function, bool rawFallback = false)
@@ -152,7 +176,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         (existingResult.Offset != result.Offset ||
                         existingResult.ConstOffset != result.ConstOffset))
                     {
-                        targetCbs[targetCb] = new SearchResult(result.SbCbSlot, result.SbCbOffset);
+                        targetCbs[targetCb] = new SearchResult(result.SbCbSlot, result.SbCbOffset, result.Handle);
                     }
                 }
                 else
@@ -195,19 +219,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public int SbCbOffset { get; }
             public Operand Offset { get; }
             public int ConstOffset { get; }
+            public bool Handle { get; }
 
-            public SearchResult(int sbCbSlot, int sbCbOffset)
+            public SearchResult(int sbCbSlot, int sbCbOffset, bool handle = false)
             {
                 SbCbSlot = sbCbSlot;
                 SbCbOffset = sbCbOffset;
+                Handle = handle;
             }
 
-            public SearchResult(int sbCbSlot, int sbCbOffset, Operand offset, int constOffset = 0)
+            public SearchResult(int sbCbSlot, int sbCbOffset, Operand offset, int constOffset = 0, bool handle = false)
             {
                 SbCbSlot = sbCbSlot;
                 SbCbOffset = sbCbOffset;
                 Offset = offset;
                 ConstOffset = constOffset;
+                Handle = handle;
             }
         }
 
@@ -216,9 +243,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             BasicBlock[] blocks,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
-            TargetLanguage targetLanguage)
+            TargetLanguage targetLanguage,
+            bool ampere = false)
         {
-            GtsContext gtsContext = new(hfm);
+            GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryHostStorageHandles());
 
             foreach (BasicBlock block in blocks)
             {
@@ -399,13 +427,97 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     targetLanguage,
                     block,
                     operation,
-                    out int functionId))
+                    out int functionId,
+                    out bool raw))
                 {
                     return null;
                 }
 
+                if (raw &&
+                    operation.Inst == Instruction.Load &&
+                    operation.StorageKind == StorageKind.GlobalMemory &&
+                    operation.GlobalVectorCount > 1 &&
+                    operation.GlobalVectorWord == 0 &&
+                    TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, out int vectorFunctionId))
+                {
+                    return GenerateRawVectorLoad(resourceManager, node, operation, vectorFunctionId);
+                }
+
                 return GenerateCallStorageOp(node, operation, null, functionId);
             }
+        }
+
+        // nxnative: the first word of a 64- or 128-bit global load whose address goes through the pool table (Operation.GlobalVectorCount)
+        private static LinkedListNode<INode> GenerateRawVectorLoad(ResourceManager resourceManager, LinkedListNode<INode> node, Operation operation, int functionId)
+        {
+            int count = operation.GlobalVectorCount;
+            int vectorMemoryId = resourceManager.GetRawVectorMemory();
+
+            node = GenerateCallStorageOp(node, operation, null, functionId);
+
+            LinkedListNode<INode> insertAfter = node;
+
+            for (LinkedListNode<INode> next = node.Next; next != null; next = next.Next)
+            {
+                if (next.Value is not Operation follower)
+                {
+                    continue;
+                }
+
+                if (follower.Inst == Instruction.Load &&
+                    follower.StorageKind == StorageKind.GlobalMemory &&
+                    follower.GlobalVectorCount == count &&
+                    follower.GlobalVectorGroup == operation.GlobalVectorGroup &&
+                    follower.GlobalVectorWord > 0)
+                {
+                    Operand word = Local();
+                    Operation load = new(Instruction.Load, StorageKind.LocalMemory, word, Const(vectorMemoryId), Const(follower.GlobalVectorWord - 1));
+
+                    insertAfter = insertAfter.List.AddAfter(insertAfter, load);
+
+                    Operand dest = follower.Dest;
+                    follower.TurnIntoCopy(word);
+                    word.UseOps.Remove(follower);
+                    follower.Dest = null;
+                    next.Value = new Operation(Instruction.Copy, dest, word);
+
+                    if (follower.GlobalVectorWord == count - 1)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (follower.GlobalVectorCount != 0 ||
+                    follower.StorageKind != StorageKind.None ||
+                    follower.Inst == Instruction.Call ||
+                    follower.Inst == Instruction.Barrier ||
+                    follower.Inst == Instruction.MemoryBarrier ||
+                    follower.Inst.IsAtomic())
+                {
+                    break;
+                }
+            }
+
+            return node;
+        }
+
+        private static bool TryGetRawVectorFunction(
+            GtsContext gtsContext,
+            ResourceManager resourceManager,
+            IGpuAccessor gpuAccessor,
+            Operation operation,
+            out int functionId)
+        {
+            int count = operation.GlobalVectorCount;
+
+            if (gtsContext.RawVectorFunctions.TryGetValue(count, out functionId))
+            {
+                return true;
+            }
+
+            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count);
         }
 
         private static bool CanUseInlineStorageOp(Operation operation, TargetLanguage targetLanguage)
@@ -608,7 +720,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             TargetLanguage targetLanguage,
             BasicBlock block,
             Operation operation,
-            out int functionId)
+            out int functionId,
+            out bool raw)
         {
             Queue<PhiNode> phis = new();
             HashSet<PhiNode> visited = [];
@@ -646,7 +759,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (result.Found)
                 {
-                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset));
+                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
                 }
                 else
                 {
@@ -665,7 +778,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (result.Found)
                     {
-                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset);
+                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
 
                         if (!targetCbs.Contains(targetCb))
                         {
@@ -682,6 +795,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             targetCbs.Sort();
 
             bool rawFallback = false;
+            raw = targetCbs.Count == 0;
 
             if (targetCbs.Count == 0)
             {
@@ -727,10 +841,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             foreach (uint targetCb in targetCbs)
             {
                 (int sbCbSlot, int sbCbOffset) = UnpackCbSlotAndOffset(targetCb);
+                bool handle = IsHandleTarget(targetCb);
 
                 Operand baseAddrLow = Cbuf(sbCbSlot, sbCbOffset);
                 Operand baseAddrHigh = Cbuf(sbCbSlot, sbCbOffset + 1);
                 Operand size = Cbuf(sbCbSlot, sbCbOffset + 2);
+
+                if (handle)
+                {
+                    Operand handleLow = baseAddrLow;
+                    baseAddrLow = context.ShiftLeft(handleLow, Const(4));
+                    baseAddrHigh = context.BitwiseAnd(context.BitwiseOr(context.ShiftLeft(baseAddrHigh, Const(4)), context.ShiftRightU32(handleLow, Const(28))), Const(0x1ffff));
+                    size = context.ShiftLeft(context.ShiftRightU32(Cbuf(sbCbSlot, sbCbOffset + 1), Const(13)), Const(4));
+                }
 
                 Operand offset = context.ISubtract(globalAddressLow, baseAddrLow);
                 Operand borrow = context.ICompareLessUnsigned(globalAddressLow, baseAddrLow);
@@ -759,7 +882,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     value = Argument(2);
                 }
 
-                SearchResult result = new(sbCbSlot, sbCbOffset);
+                SearchResult result = new(sbCbSlot, sbCbOffset, handle);
 
                 int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
 
@@ -869,7 +992,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             Operation operation,
-            out int functionId)
+            out int functionId,
+            int vectorCount = 1)
         {
             functionId = 0;
 
@@ -897,12 +1021,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             EmitterContext context = new();
 
-            GenerateRawAccess(context, operation, mapBinding, logBinding);
+            GenerateRawAccess(context, operation, mapBinding, logBinding, resourceManager, vectorCount);
 
             bool returnsValue = operation.Dest != null;
 
             if (returnsValue)
             {
+                for (int k = 0; k < vectorCount - 1; k++)
+                {
+                    context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
+                }
+
                 context.Return(MissedAccessResult(operation));
             }
             else
@@ -912,12 +1041,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Function function = new(
                 ControlFlowGraph.Create(context.GetOperations()).Blocks,
-                GetFunctionName(operation, isMultiTarget: true, []) + "Raw",
+                GetFunctionName(operation, isMultiTarget: true, []) + (vectorCount > 1 ? $"RawV{vectorCount}" : "Raw"),
                 returnsValue,
                 inArgumentsCount,
                 0);
 
-            functionId = gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
+            functionId = vectorCount > 1
+                ? gtsContext.AddRawVectorFunction(vectorCount, function)
+                : gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
 
             return true;
         }
@@ -952,7 +1083,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // nxnative: the raw path's body, in a helper whose arguments are the address (low, high) and the operation's values (as the multi-target helpers'): the pool
         // lookup, the page logged for a write, the access and its return. An address in no pool falls through to the code after it (the caller's miss return)
-        private static void GenerateRawAccess(EmitterContext context, Operation operation, int mapBinding, int logBinding)
+        private static void GenerateRawAccess(EmitterContext context, Operation operation, int mapBinding, int logBinding, ResourceManager resourceManager = null, int vectorCount = 1)
         {
             bool isSmall = IsSmallInt(operation.StorageKind);
             bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
@@ -1020,7 +1151,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand resultValue = null;
 
-            if (operation.Inst == Instruction.Load)
+            if (operation.Inst == Instruction.Load && vectorCount > 1)
+            {
+                resultValue = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hostLow, hostHigh, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()));
+            }
+            else if (operation.Inst == Instruction.Load)
             {
                 resultValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
 
@@ -1098,15 +1233,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 opCallback);
         }
 
-        private static uint PackCbSlotAndOffset(int cbSlot, int cbOffset)
+        // nxnative: bit 15 marks a target whose words hold a bindless constant buffer handle (SearchResult.Handle); constant buffer slots stay below it
+        private const int HandleBit = 0x8000;
+
+        private static uint PackCbSlotAndOffset(int cbSlot, int cbOffset, bool handle = false)
         {
-            return (uint)((ushort)cbSlot | ((ushort)cbOffset << 16));
+            return (uint)((ushort)(cbSlot | (handle ? HandleBit : 0)) | ((ushort)cbOffset << 16));
         }
 
         private static (int, int) UnpackCbSlotAndOffset(uint packed)
         {
-            return ((ushort)packed, (ushort)(packed >> 16));
+            return ((ushort)packed & (HandleBit - 1), (ushort)(packed >> 16));
         }
+
+        private static bool IsHandleTarget(uint packed) => (packed & HandleBit) != 0;
 
         private static string GetFunctionName(Operation baseOp, bool isMultiTarget, IReadOnlyList<uint> targetCbs)
         {
@@ -1131,7 +1271,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 (int sbCbSlot, int sbCbOffset) = UnpackCbSlotAndOffset(targetCb);
 
-                nameBuilder.Append($"_c{sbCbSlot}o{sbCbOffset}");
+                nameBuilder.Append($"_c{sbCbSlot}o{sbCbOffset}{(IsHandleTarget(targetCb) ? "h" : "")}");
             }
 
             return nameBuilder.ToString();
@@ -1303,6 +1443,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             globalAddress = Utils.FindLastOperation(globalAddress, block);
 
+            if (TryUnwrapHandle(gtsContext, globalAddress, block, out Operand handleCb))
+            {
+                return GetBaseAddressCbWithOffset(handleCb, Const(0), 0, handle: true);
+            }
+
             if (globalAddress.Type == OperandType.ConstantBuffer)
             {
                 return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0);
@@ -1337,7 +1482,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     offset = src1;
                 }
 
-                SearchResult result = GetBaseAddressCbWithOffset(baseAddr, offset, 0);
+                SearchResult result = TryUnwrapHandle(gtsContext, baseAddr, block, out Operand baseHandleCb)
+                    ? GetBaseAddressCbWithOffset(baseHandleCb, offset, 0, handle: true)
+                    : GetBaseAddressCbWithOffset(baseAddr, offset, 0);
                 if (result.Found)
                 {
                     return result;
@@ -1355,33 +1502,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             src1 = operation.GetSource(0);
             src2 = operation.GetSource(1);
 
-            // If we have two possible results, we give preference to the ones from
-            // the driver reserved constant buffer, as those are the ones that
-            // contains the base address.
-
-            // If both are constant buffer, give preference to the second operand,
-            // because constant buffer are always encoded as the second operand,
-            // so the second operand will always be the one from the last instruction.
-            // Unless only the first is from the driver reserved buffer: Ampere code adds uniform registers
-            // (Donkey Kong Bananza's effect compute shaders: c0 storage entry + offset from c1, by UIMAD.WIDE),
-            // and the IR keeps the order of their sources.
+            bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), block, out Operand handleCb1);
+            bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), block, out Operand handleCb2);
+            Operand base1 = handle1 ? handleCb1 : src1;
+            Operand base2 = handle2 ? handleCb2 : src2;
 
             SearchResult directResult;
 
-            if (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer &&
-                src1.GetCbufSlot() == DriverReservedCb && src2.GetCbufSlot() != DriverReservedCb)
+            if (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer &&
+                IsAddressCb(gtsContext, base1.GetCbufSlot()) && !IsAddressCb(gtsContext, base2.GetCbufSlot()))
             {
-                directResult = GetBaseAddressCbWithOffset(src1, src2, constOffset);
+                directResult = GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
             }
-            else if (src1.Type != OperandType.ConstantBuffer ||
-                (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer) ||
-                (src2.Type == OperandType.ConstantBuffer && src2.GetCbufSlot() == DriverReservedCb))
+            else if (base1.Type != OperandType.ConstantBuffer ||
+                (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer) ||
+                (base2.Type == OperandType.ConstantBuffer && IsAddressCb(gtsContext, base2.GetCbufSlot())))
             {
-                directResult = GetBaseAddressCbWithOffset(src2, src1, constOffset);
+                directResult = GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
             }
             else
             {
-                directResult = GetBaseAddressCbWithOffset(src1, src2, constOffset);
+                directResult = GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
             }
 
             if (directResult.Found)
@@ -1393,6 +1534,30 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // (ULDC.64 UR, c[0][...] -> UIADD3 UR, UR_off, UR) before adding the per-lane register in LDG/STG [Ra + UR],
             // nesting the constant buffer reference inside a chain of Add operations.
             return FindBaseAddressCbInAddTree(gtsContext, operation, 8);
+        }
+
+        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4)
+        private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, BasicBlock block, out Operand handleCb)
+        {
+            handleCb = null;
+
+            if (gtsContext.Ampere && gtsContext.HostAddressBanks &&
+                value.AsgOp is Operation shift &&
+                shift.Inst == Instruction.ShiftLeft &&
+                shift.GetSource(1).Type == OperandType.Constant &&
+                shift.GetSource(1).Value == 4)
+            {
+                Operand source = Utils.FindLastOperation(shift.GetSource(0), block);
+
+                if (source.Type == OperandType.ConstantBuffer)
+                {
+                    handleCb = source;
+
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static SearchResult FindBaseAddressCbInAddTree(GtsContext gtsContext, Operation operation, int depth)
@@ -1480,7 +1645,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             result.SbCbSlot,
                             result.SbCbOffset,
                             result.Offset,
-                            result.ConstOffset + constOffset);
+                            result.ConstOffset + constOffset,
+                            result.Handle);
                     }
 
                     return result;
@@ -1490,7 +1656,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return SearchResult.NotFound;
         }
 
-        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset)
+        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool handle = false)
         {
             if (baseAddress.Type == OperandType.ConstantBuffer)
             {
@@ -1501,7 +1667,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 // since the address size is 64-bit and the GPU only supports aligned memory access.
                 if ((sbCbOffset & 1) == 0)
                 {
-                    return new SearchResult(sbCbSlot, sbCbOffset, offset, constOffset);
+                    return new SearchResult(sbCbSlot, sbCbOffset, offset, constOffset, handle);
                 }
             }
 

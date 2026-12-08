@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using Ryujinx.Graphics.Shader.Translation;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -8,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 {
     static class AstOptimizer
     {
-        public static void Optimize(StructuredProgramContext context, bool flattenElseIf = true)
+        public static void Optimize(StructuredProgramContext context, TargetLanguage targetLanguage)
         {
             AstBlock mainBlock = context.CurrentFunction.MainBlock;
 
@@ -24,12 +25,17 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     {
                         bool isWorthPropagating = propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source);
 
-                        if (propVar.Defs.Count == 1 && isWorthPropagating)
+                        // Banana Native: a source with side effects is never propagated: its assignment stays (below), so a copy at the use ran it twice
+                        // (nx2android c6b211c: Pokémon Legends: Z-A's culling compute shaders did each warp's atomic add twice, and the GPU time grew every frame);
+                        // likewise loads from writable memory, so stores between def and use cannot overwrite the read before propagation (FFR radix sort)
+                        if (propVar.Defs.Count == 1 && isWorthPropagating && !HasSideEffects(assignment.Source) && !ReadsWritableMemory(assignment.Source))
                         {
                             PropagateExpression(propVar, assignment.Source);
                         }
 
-                        if (propVar.Type == OperandType.LocalVariable && propVar.Uses.Count == 0)
+                        // Banana Native: not when the source has side effects: an atomic whose result is never read went with its assignment (nx2android 44eca7e:
+                        // Tears of the Kingdom's visibility counter lost its add, and geometry went missing)
+                        if (propVar.Type == OperandType.LocalVariable && propVar.Uses.Count == 0 && !HasSideEffects(assignment.Source))
                         {
                             visitor.Block.Remove(assignment);
 
@@ -39,7 +45,37 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
             }
 
-            RemoveEmptyBlocks(mainBlock, flattenElseIf);
+            RemoveEmptyBlocks(mainBlock, targetLanguage);
+        }
+
+        private static bool ReadsWritableMemory(IAstNode source)
+        {
+            if (source is not AstOperation operation)
+            {
+                return false;
+            }
+
+            Instruction inst = operation.Inst & Instruction.Mask;
+
+            if (inst == Instruction.ImageLoad)
+            {
+                return true;
+            }
+
+            return inst == Instruction.Load && operation.StorageKind is StorageKind.LocalMemory or StorageKind.SharedMemory or StorageKind.SharedMemory8 or
+                StorageKind.SharedMemory16 or StorageKind.StorageBuffer or StorageKind.GlobalMemory or StorageKind.GlobalMemoryS8 or StorageKind.GlobalMemoryS16 or
+                StorageKind.GlobalMemoryU8 or StorageKind.GlobalMemoryU16;
+        }
+
+        private static bool HasSideEffects(IAstNode source)
+        {
+            return source is AstOperation operation && (operation.Inst & Instruction.Mask) switch
+            {
+                Instruction.AtomicAdd or Instruction.AtomicAnd or Instruction.AtomicCompareAndSwap or Instruction.AtomicMaxS32 or Instruction.AtomicMaxU32 or
+                Instruction.AtomicMinS32 or Instruction.AtomicMinU32 or Instruction.AtomicOr or Instruction.AtomicSwap or Instruction.AtomicXor or
+                Instruction.Call or Instruction.ImageAtomic => true,
+                _ => false,
+            };
         }
 
         private static bool IsWorthPropagating(IAstNode source)
@@ -84,7 +120,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
         }
 
-        private static void RemoveEmptyBlocks(AstBlock mainBlock, bool flattenElseIf)
+        private static void RemoveEmptyBlocks(AstBlock mainBlock, TargetLanguage targetLanguage)
         {
             Queue<AstBlock> pending = new();
 
@@ -129,7 +165,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         parent.Remove(block);
                     }
                 }
-                else if (flattenElseIf && isIf && parent.Type == AstBlockType.Else && parent.Count == (hasElse ? 2 : 1))
+                // Banana Native: not for SPIR-V. Its generator branches from an If only into an Else that follows it (SpirvGenerator's BlockEntered), never into an ElseIf,
+                // so the else-if's whole branch became unreachable code (nx2android 02e336f: Xenoblade Chronicles 3's cloud shaders lost a loop's exit and the GPU was reset)
+                else if (targetLanguage != TargetLanguage.Spirv && isIf && parent.Type == AstBlockType.Else && parent.Count == (hasElse ? 2 : 1))
                 {
                     AstBlock parentOfParent = parent.Parent;
 

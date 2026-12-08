@@ -18,12 +18,23 @@
     <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
     <InvariantGlobalization>true</InvariantGlobalization>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <!-- CS0436: Sha256.cs's System.Security.Cryptography.SHA256 replaces the framework's on purpose -->
     <NoWarn>$(NoWarn);CS0436</NoWarn>
     <!-- A call that needs reflection (RequiresUnreferencedCode / RequiresDynamicCode) works under the JIT and throws here: an error, not a warning (dmsh_xlate.csproj does the same) -->
-    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050</WarningsAsErrors>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050;IL3002</WarningsAsErrors>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../../../'))=/_/</PathMap>
+    <Deterministic>true</Deterministic>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <RyuSrc Condition="'$(RyuSrc)' == ''">$(MSBuildThisFileDirectory)../../../third_party/ryujinx</RyuSrc>
   </PropertyGroup>
+  <ItemGroup>
+    <IlcArg Include="--runtimeopt:GCgen0size=1000000" />
+    <IlcArg Include="--runtimeopt:GCLOHThreshold=1000000" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Include="../dmsh_xlate/Program.cs" />
     <Compile Include="Sha256.cs" />

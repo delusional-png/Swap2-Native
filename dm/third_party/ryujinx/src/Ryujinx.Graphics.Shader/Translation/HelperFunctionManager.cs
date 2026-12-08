@@ -76,10 +76,26 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 HelperFunctionName.ConvertDoubleToFloat => GenerateConvertDoubleToFloatFunction(),
                 HelperFunctionName.ConvertFloatToDouble => GenerateConvertFloatToDoubleFunction(),
+                HelperFunctionName.SharedFence => GenerateSharedFence(),
                 HelperFunctionName.TexelFetchScale => GenerateTexelFetchScaleFunction(),
                 HelperFunctionName.TextureSizeUnscale => GenerateTextureSizeUnscaleFunction(),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
+        }
+
+        // nxnative: the fence SharedMemoryFence puts between a shared memory store and a later shared memory load. Here a memory barrier at workgroup scope (OpMemoryBarrier: a fence,
+        // not an execution barrier, so it is valid in divergent code); the dmsh_ name keeps the helper's name in the SPIR-V, and the shader build replaces its body in the Metal source
+        // with a simdgroup-scope fence on threadgroup memory (dmsh_rewrite.py tg_fence), which is what a warp's own order needs: the name and the empty parameter list are the contract
+        public const string SharedFenceName = "dmsh_tg_fence";
+
+        private static Function GenerateSharedFence()
+        {
+            EmitterContext context = new();
+
+            context.GroupMemoryBarrier();
+            context.Return();
+
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, SharedFenceName, false, 0, 0);
         }
 
         private static Function GenerateConvertDoubleToFloatFunction()

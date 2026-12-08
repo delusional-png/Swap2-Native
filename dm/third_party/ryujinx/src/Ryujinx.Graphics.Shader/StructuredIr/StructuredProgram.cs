@@ -22,6 +22,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         {
             StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode);
 
+            // nxnative: which functions run subgroup operations (themselves or in a callee), for LoopExitCohort
+            bool[] subgroupFunctions = LoopExitCohort.SubgroupFunctions(functions);
+
             for (int funcIndex = 0; funcIndex < functions.Count; funcIndex++)
             {
                 Function function = functions[funcIndex];
@@ -70,8 +73,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
                 GotoElimination.Eliminate(context.GetGotos());
 
-                // nxnative 2f0210db: SPIR-V has no else-if construct; keep nested Else { If } blocks instead of flattening to ElseIf for GLSL syntax.
-                AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv);
+                LoopExitCohort.Apply(context.CurrentFunction.MainBlock, callee => callee >= 0 && callee < subgroupFunctions.Length && subgroupFunctions[callee]);
+
+                AstOptimizer.Optimize(context, targetLanguage);
 
                 context.LeaveFunction();
             }

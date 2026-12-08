@@ -415,6 +415,33 @@ def strip_unused_caps(m):
 
 
 GLSL_PRECISE = {37: 79, 40: 80, 43: 81}   # GLSL.std.450 FMin / FMax / FClamp → NMin / NMax / NClamp
+GLSL_INVERSE_SQRT = 32                    # GLSL.std.450 InverseSqrt; 80 above is NMax
+
+
+def safe_inversesqrt(m):
+    """A scalar InverseSqrt of 0 gives Inf on Vulkan and the next 0*Inf is NaN (Maxwell's RSQ gives a finite value). Put NMax(x, smallest normal) before each
+    scalar float InverseSqrt so a degenerate normal (dot 0) becomes a large finite inverse instead. → instructions rewritten."""
+    sets = {x[1] for x in m.ins if x[0] & 0xffff == OP_EXT_INST_IMPORT and string_at(x, 2)[0] == 'GLSL.std.450'}
+    if not sets: return 0
+    glsl = next(iter(sets))
+    ft = m.find_type(OP_TYPE_FLOAT, 32)
+    if not ft: return 0
+    sites = [x for x in m.ins if len(x) == 6 and x[0] & 0xffff == OP_EXT_INST and x[1] == ft and x[3] == glsl and x[4] == GLSL_INVERSE_SQRT
+             and m.int_type(ft) is None and m.op(ft) == OP_TYPE_FLOAT]
+    if not sites: return 0
+    tiny = m.add_const(ft, 0x00800000)
+    out, n = [], 0
+    for x in m.ins:
+        if x in sites:
+            r = m.new_id()
+            out.append([7 << 16 | OP_EXT_INST, ft, r, glsl, 80, x[5], tiny])
+            out.append([x[0], x[1], x[2], x[3], x[4], r])
+            n += 1
+        else:
+            out.append(x)
+    m.ins = out
+    m.index()
+    return n
 
 
 def precise_minmax(m):
@@ -2370,6 +2397,23 @@ def unit_render_scale(m):
         m.ins = [y for y in m.ins if not (y[0] & 0xffff in (OP_NAME, OP_DECORATE) and y[1] in gone)]
     m.index()
     return calls
+
+
+def txq_extra_components(m):
+    """A size query's component past the image's dimensions taken as 1, the depth the hardware reports for an image without one. → the number of components replaced"""
+    sizes = {x[2]: x[1] for x in m.ins if x[0] & 0xffff in (103, 104) and len(x) >= 4}   # OpImageQuerySizeLod, OpImageQuerySize: result → its type
+    if not sizes: return 0
+    i32 = m.find_type(OP_TYPE_INT, 32, 1)
+    def past(x):
+        if x[0] & 0xffff != OP_COMPOSITE_EXTRACT or len(x) != 5 or x[3] not in sizes or x[1] != i32: return False
+        t = sizes[x[3]]
+        return x[4] >= (m.types[t][3] if m.op(t) == OP_TYPE_VECTOR else 1)
+    bad = [x for x in m.ins if past(x)]
+    if not bad: return 0
+    one = m.add_const(i32, 1)
+    for x in bad: x[:] = [4 << 16 | OP_COPY_OBJECT, x[1], x[2], one]
+    m.index()
+    return len(bad)
 
 
 # ---------- Mesh plane stores deferred to one scatter (defer_mesh_plane_stores) ----------
