@@ -360,27 +360,44 @@ def optional_keys(g):
 
 def run_in_process(script, args, env, log):
     """script run as `python3 script args` would run it, in this process: its sys.argv, env added to os.environ, stdout and stderr to the file log;
-    everything put back after it (the modules it imported from outside the standard library are dropped, so the next run starts afresh). → its exit code"""
-    saved = (sys.argv, list(sys.path), dict(os.environ), set(sys.modules), sys.stdout, sys.stderr, os.getcwd())
+    everything put back after it (the modules it imported from outside the standard library are dropped, so the next run starts afresh). If the script asks for a
+    DM_PATCH_FRONT retry via DM_PATCH_FRONT_RETRY, rerun it in-process with DM_PATCH_FRONT set (capped at 3 retries). → its exit code"""
+    saved = (list(sys.argv), list(sys.path), dict(os.environ), set(sys.modules), sys.stdout, sys.stderr, os.getcwd())
+    argv0, path0, environ, mods, so, se, cwd = saved
+    std = os.path.realpath(sys.base_prefix) + os.sep
+    def restore(streams=False):
+        sys.argv, sys.path[:] = list(argv0), path0
+        if streams: sys.stdout, sys.stderr = so, se
+        os.environ.clear(); os.environ.update(environ); os.chdir(cwd)
+        for m in set(sys.modules) - mods:
+            if not os.path.realpath(getattr(sys.modules.get(m), '__file__', None) or '').startswith(std): sys.modules.pop(m, None)
     code = 0
+    extra = dict(env, DM_IN_PROCESS='1')
     with open(log, 'w', buffering=1, encoding='utf-8', errors='backslashreplace') as f:
-        sys.stdout = sys.stderr = f
         try:
-            os.environ.update(env); sys.argv = [str(script)] + [str(a) for a in args]; sys.path.insert(0, str(Path(script).parent))
-            runpy.run_path(str(script), run_name='__main__')
-        except SystemExit as e:
-            if e.code is None: code = 0
-            elif isinstance(e.code, int): code = e.code
-            else: print(e.code, file=f); code = 1
-        except BaseException:
-            import traceback; traceback.print_exc(); code = 1
+            for attempt in range(4):   # initial run + up to 3 DM_PATCH_FRONT retries
+                sys.stdout = sys.stderr = f
+                os.environ.update(extra); os.environ.pop('DM_PATCH_FRONT_RETRY', None)
+                sys.argv = [str(script)] + [str(a) for a in args]; sys.path.insert(0, str(Path(script).parent))
+                code = 0
+                try:
+                    runpy.run_path(str(script), run_name='__main__')
+                except SystemExit as e:
+                    if e.code is None: code = 0
+                    elif isinstance(e.code, int): code = e.code
+                    else: print(e.code, file=f); code = 1
+                except BaseException:
+                    import traceback; traceback.print_exc(); code = 1
+                retry_front = os.environ.pop('DM_PATCH_FRONT_RETRY', None)
+                if not retry_front: break
+                if attempt == 3:
+                    print(f'[RED] {script}: exceeded 3 DM_PATCH_FRONT retries ({retry_front})', file=f)
+                    code = 1
+                    break
+                extra['DM_PATCH_FRONT'] = retry_front
+                restore()
         finally:
-            argv, path, environ, mods, so, se, cwd = saved
-            sys.argv, sys.path[:], sys.stdout, sys.stderr = argv, path, so, se
-            os.environ.clear(); os.environ.update(environ); os.chdir(cwd)
-            std = os.path.realpath(sys.base_prefix) + os.sep
-            for m in set(sys.modules) - mods:
-                if not os.path.realpath(getattr(sys.modules.get(m), '__file__', None) or '').startswith(std): sys.modules.pop(m, None)
+            restore(streams=True)
     return code
 
 
