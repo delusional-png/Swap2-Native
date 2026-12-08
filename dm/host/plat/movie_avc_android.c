@@ -50,7 +50,9 @@ static void keep_ps(mavc *a, const uint8_t *nal, size_t n) {
 static size_t next_sc(const uint8_t *p, size_t n, size_t i) { for (; i + 3 <= n; i++) if (!p[i] && !p[i + 1] && p[i + 2] == 1) return i; return n; }
 static void each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_t *, size_t), void *ctx) {
     size_t s = next_sc(p, n, 0);
-    if (s < n && s <= 1) {
+    int annexb = s < n;
+    for (size_t i = 0; i < s && annexb; i++) if (p[i]) annexb = 0;
+    if (annexb) {
         while (s < n) {
             size_t b = s + 3, e = next_sc(p, n, b), end = e;
             while (end > b && !p[end - 1]) end--;
