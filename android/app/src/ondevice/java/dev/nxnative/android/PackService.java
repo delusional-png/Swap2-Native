@@ -278,6 +278,7 @@ public final class PackService extends Service {
     }
 
     private void work() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
         Job j = job;
         wake.acquire(7 * 3600_000L);
         try {
@@ -496,17 +497,25 @@ public final class PackService extends Service {
         }
     }
 
+    private long totalMemoryBytes() {
+        ActivityManager am = getSystemService(ActivityManager.class);
+        if (am == null) return 0;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        return mi.totalMem;
+    }
+
+    /** Concurrent Python worker threads during Step 4: use all cores on high-RAM 8+ core devices */
+    private int packWorkers() {
+        int cpus = Runtime.getRuntime().availableProcessors();
+        return (totalMemoryBytes() >= (10L << 30) && cpus >= 8) ? cpus : Math.max(1, cpus - 2);
+    }
+
     /** Concurrent dmsh_xlate_main calls during Step 4: scaled to device RAM and CPU cores */
     private int xlateWorkers() {
-        ActivityManager am = getSystemService(ActivityManager.class);
-        long totalMem = 0;
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            totalMem = mi.totalMem;
-        }
+        long totalMem = totalMemoryBytes();
         int cpus = Runtime.getRuntime().availableProcessors();
-        if (totalMem >= (10L << 30) && cpus >= 8) return 3;
+        if (totalMem >= (10L << 30) && cpus >= 8) return 4;
         if (totalMem >= (6L << 30) && cpus >= 6) return 2;
         return 1;
     }
@@ -589,7 +598,7 @@ public final class PackService extends Service {
             for (ShaderResults.Failed f : again) b.append("[retry] translating again, it failed before: ").append(f).append('\n');
             if (b.length() > 0) Files.write(log.toPath(), b.toString().getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND);
         }
-        int workers = Math.max(1, Runtime.getRuntime().availableProcessors() - 2);
+        int workers = packWorkers();
         PackEngine.setenv("DM_GAME", j.titleId());
         File userProfiles = Profile.userDir();   // external profiles (overrides or games not built into the APK): searched before dm/games (DM_GAMES_FIRST=1)
         if (userProfiles.isDirectory()) {
@@ -657,11 +666,13 @@ public final class PackService extends Service {
             Job.deleteTree(vkWork);
             if (!vkWork.mkdirs() && !vkWork.isDirectory()) throw new IOException("cannot make " + vkWork);
             PackEngine.setenv("WORK", vkWork.getPath());
-            PackEngine.setenv("DMSH_VK_BATCH", "16");
+            PackEngine.setenv("DMSH_VK_BATCH", "8");
             PackEngine.setenv("DMSH_VK_XLATE_J", String.valueOf(xlateWorkers()));
+            PackEngine.setenv("DMSH_VK_ZSTD_LEVEL", "4");
         } else {
             PackEngine.setenv("WORK", "");
             PackEngine.setenv("DMSH_VK_XLATE_J", "1");
+            PackEngine.setenv("DMSH_VK_ZSTD_LEVEL", "");
         }
         // Tests: ondevice/env.txt, KEY=VALUE lines, overrides any of the above for the tools (e.g. DMSH_VK_XLATE_J=6 to compare the translator's threads)
         applyEnvFile(j, log);

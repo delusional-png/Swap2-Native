@@ -2416,6 +2416,200 @@ def txq_extra_components(m):
     return len(bad)
 
 
+ATOMIC_IMAGE_FORMATS = {3, 24, 33, 34, 40}   # R32f, R32i, R32ui, R64i, R64ui (VUID-StandaloneSpirv-OpImageTexelPointer-04658)
+
+
+def fix_texel_pointer_formats(m):
+    """Ensure every OpTypeImage used by OpImageTexelPointer declares a Vulkan-valid atomic image format
+    (VUID-StandaloneSpirv-OpImageTexelPointer-04658: R32f, R32i, R32ui, R64i, or R64ui). In particular,
+    SURED.MAX.U64 under MetalImageAtomics emits Rg32ui (35) with two 32-bit atomics, which spirv-val refuses.
+    → number of image variables/types updated."""
+    parent = {}
+    for x in m.ins:
+        op = x[0] & 0xffff
+        if op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_COPY_OBJECT) and len(x) >= 4:
+            parent[x[2]] = x[3]
+    def root_var(vid):
+        seen = set()
+        while vid in parent and vid not in m.vars and vid not in seen:
+            seen.add(vid); vid = parent[vid]
+        return vid if vid in m.vars else None
+    tp_vars = {v for x in m.ins if x[0] & 0xffff == OP_IMAGE_TEXEL_POINTER and len(x) >= 4 and (v := root_var(x[3])) is not None}
+    if not tp_vars: return 0
+    other_imgs = set()
+    for vid, (ptr, _) in m.vars.items():
+        if vid in tp_vars: continue
+        el, _ = m.strip_arrays(m.pointee(ptr)[1])
+        if m.op(el) == OP_TYPE_IMAGE: other_imgs.add(el)
+    fixed, made = 0, set()
+    for vid in sorted(tp_vars):
+        ptr, sc = m.vars[vid]
+        t = m.pointee(ptr)[1]
+        chain = []
+        cur = t
+        while m.op(cur) in (OP_TYPE_ARRAY, OP_TYPE_RUNTIME_ARRAY):
+            chain.append(m.types[cur]); cur = m.types[cur][2]
+        if m.op(cur) != OP_TYPE_IMAGE: continue
+        img_ins = m.types[cur]
+        if len(img_ins) < 9 or img_ins[8] in ATOMIC_IMAGE_FORMATS: continue
+        st = img_ins[2]
+        if m.op(st) == OP_TYPE_FLOAT: fmt = 3
+        elif (it := m.int_type(st)): fmt = (34 if it[1] else 40) if it[0] == 64 else (24 if it[1] else 33)
+        else: continue
+        if cur not in other_imgs:
+            img_ins[8] = fmt; fixed += 1
+        else:
+            new_img = m.add_type(OP_TYPE_IMAGE, *img_ins[2:8], fmt, *img_ins[9:])
+            made.add(new_img); cur_t = new_img
+            for arr in reversed(chain):
+                cur_t = m.add_type(OP_TYPE_ARRAY, cur_t, arr[3]) if arr[0] & 0xffff == OP_TYPE_ARRAY else m.add_type(OP_TYPE_RUNTIME_ARRAY, cur_t)
+                made.add(cur_t)
+            new_ptr = m.add_type(OP_TYPE_POINTER, sc, cur_t)
+            p_elem = m.add_type(OP_TYPE_POINTER, sc, new_img)
+            made |= {new_ptr, p_elem}
+            for x in m.ins:
+                op = x[0] & 0xffff
+                if op == OP_VARIABLE and x[2] == vid: x[1] = new_ptr
+                elif op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and x[3] == vid and x[1] != p_elem: x[1] = p_elem
+            m.vars[vid] = (new_ptr, sc)
+            fixed += 1
+    if made: types_before_globals(m, made)
+    if fixed: m.index()
+    return fixed
+
+
+IMAGE_OPERAND_WORDS = [(0x01, 1), (0x02, 1), (0x04, 2), (0x08, 1), (0x10, 1), (0x20, 1), (0x40, 1), (0x80, 1)]   # Bias, Lod, Grad, ConstOffset, Offset, ConstOffsets, Sample, MinLod
+
+
+def lower_image_offsets(m):
+    """Lower dynamic Offset operands on OpImageFetch instructions to explicit coordinate addition (OpIAdd),
+    satisfying Vulkan 1.3 SPIR-V VUID-RuntimeSpirv-Offset-10213, then lower OpImageSample* offsets."""
+    type_of = {x[2]: x[1] for x in m.ins if len(x) >= 3 and x[1] in m.types}
+    out = []
+    changed = False
+    for x in m.ins:
+        op = x[0] & 0xffff
+        if op == 95 and len(x) >= 6 and (x[5] & 0x10):   # 95: OpImageFetch with Offset
+            mask = x[5]
+            pos, cur = {}, 6
+            for bit, cnt in IMAGE_OPERAND_WORDS:
+                if mask & bit: pos[bit] = cur; cur += cnt
+            offset_id = x[pos[0x10]]
+            coord_id = x[4]
+            ct = type_of.get(coord_id) or type_of.get(offset_id)
+            ot = type_of.get(offset_id) or ct
+            if ct == ot:
+                new_coord = m.new_id()
+                out.append([5 << 16 | OP_IADD, ct, new_coord, coord_id, offset_id])
+            else:
+                nc = m.types[ct][3] if m.op(ct) == OP_TYPE_VECTOR else 1
+                no = m.types[ot][3] if m.op(ot) == OP_TYPE_VECTOR else 1
+                cs = m.types[ct][2] if nc > 1 else ct
+                os_ = m.types[ot][2] if no > 1 else ot
+                comps = []
+                for c in range(nc):
+                    if nc > 1:
+                        cc = m.new_id(); out.append([5 << 16 | OP_COMPOSITE_EXTRACT, cs, cc, coord_id, c])
+                    else:
+                        cc = coord_id
+                    if c < no:
+                        if no > 1:
+                            oc = m.new_id(); out.append([5 << 16 | OP_COMPOSITE_EXTRACT, os_, oc, offset_id, c])
+                        else:
+                            oc = offset_id
+                        if os_ != cs:
+                            bc = m.new_id(); out.append([4 << 16 | OP_BITCAST, cs, bc, oc]); oc = bc
+                        ac = m.new_id(); out.append([5 << 16 | OP_IADD, cs, ac, cc, oc]); cc = ac
+                    comps.append(cc)
+                if nc == 1:
+                    new_coord = comps[0]
+                else:
+                    new_coord = m.new_id()
+                    out.append([(3 + nc) << 16 | OP_COMPOSITE_CONSTRUCT, ct, new_coord, *comps])
+            new_mask = mask & ~0x10
+            new_x = x[:4] + [new_coord]
+            if new_mask:
+                new_x.append(new_mask)
+                for bit, cnt in IMAGE_OPERAND_WORDS:
+                    if mask & bit and bit != 0x10: new_x.extend(x[pos[bit]:pos[bit] + cnt])
+            new_x[0] = (len(new_x) << 16) | op
+            out.append(new_x)
+            changed = True
+            continue
+        out.append(x)
+    if changed:
+        m.ins = out
+        m.index()
+    return lower_sample_offsets(m) or changed
+
+
+def lower_sample_offsets(m):
+    """A non-constant Offset image operand on OpImageSample{,Dref}{Implicit,Explicit}Lod (Maxwell's TEX .AOFFI with the offsets in a register) moved into the coordinates:
+    coord.xy += vec(offset) / the size of the level sampled (Vulkan allows Offset only on gathers without maintenance8, VUID-RuntimeSpirv-Offset-10213). The level: Lod's value;
+    with Grad, level 0; else OpImageQueryLod's level plus Bias; rounded and clamped to the image's levels. → whether a sample was changed"""
+    OPS = {87: 5, 88: 5, 89: 6, 90: 6}   # opcode → the index of its image operands mask
+    def todo_list(): return [k for k, x in enumerate(m.ins) if (x[0] & 0xffff) in OPS and len(x) > OPS[x[0] & 0xffff] and x[OPS[x[0] & 0xffff]] & 0x10]
+    if not todo_list(): return False
+    glsl = ensure_glsl(m)   # every declaration first: they move the instructions below them
+    if 50 not in m.caps:   # ImageQuery
+        at = max(k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_CAPABILITY)
+        m.ins.insert(at + 1, [2 << 16 | OP_CAPABILITY, 50]); m.caps.append(50)
+    f32 = m.add_type(OP_TYPE_FLOAT, 32); i32 = m.add_type(OP_TYPE_INT, 32, 1); v2f = m.add_type(OP_TYPE_VECTOR, f32, 2)
+    ivec = {1: i32, **{q: m.add_type(OP_TYPE_VECTOR, i32, q) for q in (2, 3, 4)}}
+    c0, c1 = m.add_const(i32, 0), m.add_const(i32, 1)
+    type_of = {x[2]: x[1] for x in m.ins if len(x) >= 3 and x[1] in m.types}
+    todo = todo_list()
+    lowered = {}
+    for k in todo:
+        x = m.ins[k]; op = x[0] & 0xffff; mi = OPS[op]; mask = x[mi]
+        si, coord = x[3], x[4]
+        st_id = type_of.get(si)
+        if not st_id or m.op(st_id) != OP_TYPE_SAMPLED_IMAGE: continue
+        img_t = m.types[st_id][2]; it = m.types[img_t]
+        dim, arrayed = it[3], it[5]
+        n = {0: 1, 1: 2, 2: 3}.get(dim)
+        if n is None: continue   # Offset is not allowed on cube images, nor on other dimensions
+        pos, cur = {}, mi + 1
+        for bit, cnt in IMAGE_OPERAND_WORDS:
+            if mask & bit: pos[bit] = cur; cur += cnt
+        pre = []
+        def em(o, ty, *ops, pre=pre):
+            r = m.new_id(); pre.append([(3 + len(ops)) << 16 | o, ty, r, *ops]); return r
+        img = em(100, img_t, si)   # OpImage
+        if 0x02 in pos: lv = x[pos[0x02]]
+        elif 0x04 in pos: lv = None
+        else:
+            lv = em(OP_COMPOSITE_EXTRACT, f32, em(105, v2f, si, coord), 0)   # OpImageQueryLod: the level accessed
+            if 0x01 in pos: lv = em(OP_FADD, f32, lv, x[pos[0x01]])
+        if lv is None: level = c0
+        else:
+            top = em(130, i32, em(106, i32, img), c1)   # OpISub(OpImageQueryLevels, 1)
+            level = em(OP_EXT_INST, i32, glsl, 45, em(110, i32, em(OP_EXT_INST, f32, glsl, 1, lv)), c0, top)   # SClamp(ConvertFToS(Round(lv)), 0, levels - 1)
+        nq = n + arrayed
+        size = em(103, ivec[nq], img, level)   # OpImageQuerySizeLod
+        off = x[pos[0x10]]
+        ct = type_of[coord]; nc = m.types[ct][3] if m.op(ct) == OP_TYPE_VECTOR else 1
+        comps = [em(OP_COMPOSITE_EXTRACT, f32, coord, c) for c in range(nc)] if nc > 1 else [coord]
+        for c in range(n):
+            sc = size if nq == 1 else em(OP_COMPOSITE_EXTRACT, i32, size, c)
+            oc = off if n == 1 else em(OP_COMPOSITE_EXTRACT, i32, off, c)
+            comps[c] = em(OP_FADD, f32, comps[c], em(136, f32, em(111, f32, oc), em(111, f32, sc)))   # + float(offset) / float(size)
+        nco = comps[0] if nc == 1 else em(OP_COMPOSITE_CONSTRUCT, ct, *comps)
+        nm = mask & ~0x10
+        y = x[:4] + [nco] + x[5:mi]
+        if nm:
+            y.append(nm)
+            for bit, cnt in IMAGE_OPERAND_WORDS:
+                if mask & bit and bit != 0x10: y.extend(x[pos[bit]:pos[bit] + cnt])
+        y[0] = len(y) << 16 | op
+        lowered[k] = pre + [y]
+    if not lowered: return False
+    out = []
+    for k, x in enumerate(m.ins): out.extend(lowered.get(k, [x]))
+    m.ins = out; m.index()
+    return True
+
+
 # ---------- Mesh plane stores deferred to one scatter (defer_mesh_plane_stores) ----------
 # A Switch 2 mesh program writes its outputs through the translator's plane stores (SpirvMeshEntry.cs mesh_plane_store: the plane word and its value → a chain of
 # guarded stores, one per plane, into the mesh outputs). Drivers inline every function call, so each call site carries the whole chain: Ocarina of Time's foliage

@@ -674,11 +674,13 @@ def finish(key, w, job, c1):
             if rx.returncode or not os.path.exists(sp): return 'translation failed', ('integer-input retranslation: ' + rx.stderr.strip())[:160], None
             res = json.load(open(os.path.join(w, key + '.res.json'))); m = spv.Module(open(sp, 'rb').read())
     vcull = stage == 'gs' and spv.private_viewport_mask(m)   # before strip_unused_caps: the capability goes with the output
+    spv.fix_texel_pointer_formats(m)
     dropped = spv.strip_unused_caps(m)
     added = spv.formatless_storage_caps(m)
     n_precise = spv.precise_minmax(m)
     spv.safe_inversesqrt(m)
     spv.txq_extra_components(m)
+    spv.lower_image_offsets(m)
     hmma = stage == 'cs' and spv.hmma_lds(m)   # the HMMA helper's calls lowered at their sites, gathers shared (vk_android_spv.py hmma_lds)
     scse = spv.shuffle_cse(m)   # shuffles with their constant addends taken out, repeats in a block shared: the base module and, below, shuffle_lds's (vk_android_spv.py shuffle_cse)
     spv.query_dim3(m, query_3d_slots(m))   # 2D slots only size-queried, whose handle the shader binds as 3D too: 3D (vk_android_spv.py query_dim3)
@@ -785,7 +787,7 @@ def ps_variants(key, m, fm):
 def key_int(k): return int(k, 16)
 
 
-ZSTD_LEVEL = 19   # SPIR-V of this translator compresses about 5:1 at 19 (3.5:1 at 3); a trained dictionary gained 1-7 % more and is not used
+ZSTD_LEVEL = max(1, min(22, int(os.environ.get('DMSH_VK_ZSTD_LEVEL') or 19)))   # SPIR-V compresses ~5:1 at 19 (desktop default); Android sets 4 for throughput (standard frames, same decompressed SPIR-V)
 
 
 def pack_module(data):
@@ -1066,12 +1068,40 @@ def fin(key, bd, job, c1, xerr):
     except (ValueError, KeyError, IndexError, StopIteration) as e: return key, 'reflection failed', f'{type(e).__name__}: {e}'[:160], None
 
 
+def _mesh_layout_from_rec(stage, rec):
+    """Derive a task/mesh layout from an NVN2 BTCDBTCD record when shader_facts.tsv lacks 'mesh'."""
+    if len(rec) < 0x38 or rec[:8] != b'BTCDBTCD': return {}
+    tl, cl = struct.unpack_from('<2I', rec, 0x28)
+    if 0x38 + cl + tl > len(rec) or tl < 0x68: return {}
+    code, ctl = rec[0x38:0x38 + cl], rec[0x38 + cl:0x38 + cl + tl]
+    threads, payload = struct.unpack_from('<HH', ctl, 0x58)
+    maxv, maxp = struct.unpack_from('<HH', ctl, 0x60)
+    if not threads: return {}
+    if stage == 'ts': return {'local': [threads, 1, 1], 'shared': 0, 'mesh': [0, 0, payload]}
+    if len(code) < 0x50: return {}
+    topology = ctl[0x5f]
+    if topology not in (1, 3): return {}
+    planes = [132] * (code[0x35] >> 3 & 1) + [c for c in range(4) if code[0x35] >> (4 + c) & 1] + [4 + i for i in range(128) if code[0x36 + i // 8] >> (i % 8) & 1]
+    layout = [maxv, maxp, payload, *planes]
+    second = struct.unpack_from('<I', ctl, 0x64)[0]
+    h = code[second:second + 0x50] if second and len(code) >= second + 0x50 else bytes(0x50)
+    pre_prim = sum(bin(b).count('1') for b in h[0x30:0x36])
+    gen_prim = [4 + i for i in range(128) if h[0x36 + i // 8] >> (i % 8) & 1]
+    post_prim = sum(bin(b).count('1') for b in h[0x46:0x50])
+    prim = [-3] * pre_prim + gen_prim + [-3] * post_prim
+    if prim: layout += [-1, *prim]
+    return {'local': [threads, 1, 1], 'shared': 0, 'mesh': layout, 'mesh_topology': topology}
+
+
 def run_batch(batch):
     """Translate a batch of shaders in one translator call, finish each (fin) and write its result file"""
     bd = tempfile.mkdtemp(prefix='b_', dir=w); jobs, c1s = {}, {}
     for key in batch:
         name, k = loc[key]
-        jobs[key], c1s[key] = NS['job_for'](key, name, _rec(name, k), bd)
+        rec = _rec(name, k)
+        jobs[key], c1s[key] = NS['job_for'](key, name, rec, bd)
+        if STAGE_OF[key] in ('ts', 'ms') and 'mesh' not in jobs[key]:
+            jobs[key].update(_mesh_layout_from_rec(STAGE_OF[key], rec))
         jobs[key].update(ANSWERS)
         if STAGE_OF[key] == 'ms': jobs[key]['gl_depth_spec'] = VK['SPEC_GL_DEPTH']
     r = translate([jobs[k] for k in batch], bd, batch[0])
