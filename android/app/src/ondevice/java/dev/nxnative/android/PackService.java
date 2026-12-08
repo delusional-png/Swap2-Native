@@ -957,7 +957,7 @@ public final class PackService extends Service {
         // The mods folder (<Switch2>/Mods/<title ID>/<mod>/exefs/<build ID>.ips|.pchtxt; an older mods/ while it is there: ExefsMods.root): the rewrite applies a module's exefs patches before rewriting it, and its key names
         // them (pack_android.py --mods, PackCheck.mods); a folder that is not there means no mods
         PackEngine.setenv("DM_MODS_DIR", PackCheck.modsRoot().getPath());
-        PackEngine.setenv("DM_REWRITE_J", "1");
+        PackEngine.setenv("DM_REWRITE_J", String.valueOf(Math.min(4, Math.max(1, workers))));
         PackEngine.setenv("NX_PACK_JOBS", String.valueOf(workers));
         PackEngine.setenv("J", s.equals("split") ? "1" : String.valueOf(workers));   // the split's J is its process pool: 1 = in this process
         PackEngine.setenv("DM_SPLIT_RESUME", splitScan.getPath());   // the split's kept scan results (only shader_split.py reads it)

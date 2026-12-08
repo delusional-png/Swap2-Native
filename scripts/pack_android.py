@@ -459,7 +459,7 @@ def rewrite(py, srcs, out, jobs, g, in_process=False, mods=None):
             print(f'  {m}: rewriting {src} (in process)', flush=True)
             t0 = time.monotonic()
             rc = run_in_process(REPO / 'dm/tools/patch_nso.py', [str(rewriter_src(src, out, m, mods.get(m, ()))), staging(out, m), m, '--target', 'android'],
-                                {'DM_GAME': g.id, 'DM_REWRITE_J': '1', 'DM_EXEFS_MODS': mod_labels(mods, m)}, out / f'rewrite_{m}.log')
+                                {'DM_GAME': g.id, 'DM_REWRITE_J': os.environ.get('DM_REWRITE_J', '1'), 'DM_EXEFS_MODS': mod_labels(mods, m)}, out / f'rewrite_{m}.log')
             if rc:
                 tail = (out / f'rewrite_{m}.log').read_text(errors='replace').splitlines()[-20:]
                 raise Error(f'patch_nso.py exit code {rc} on {m}:\n' + '\n'.join(tail))

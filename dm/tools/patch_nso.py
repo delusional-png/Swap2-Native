@@ -13,7 +13,7 @@
 #   Registered observation gates (OBS of the patch files, restricted by build ID): one instruction at the entry is replaced with "enter the host observation callback → execute the original instruction → jump back", so diagnostics modify zero code at runtime; listed in <name>.obs.tsv
 # The key page only stores "actual key number × 8" at the end of the data segment, and patch code fetches thread slots indirectly through the key page: the loader may use any key number.
 # Output: <name>.patched.bin (key page and patch area appended after the image at PATCH_OFF; when that would start beyond 112 MB the patch area sits before the base, see FAR; a text longer than a B reaches adds a second one after the image, see TWO), <name>.fixups.tsv (layout and key page index header), <name>.gates.tsv, <name>.sites.tsv, <name>.cuts.tsv, <name>.obs.tsv, <name>.changed.tsv (the text words whose instructions no longer run as the file has them)
-import struct, re, sys, os, glob, shlex, types, importlib.util, multiprocessing, signal
+import struct, re, sys, os, glob, shlex, types, importlib.util, multiprocessing, signal, threading, concurrent.futures
 from itertools import combinations
 import capstone
 if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_ARCH_ARM64, ARM64_OP_*), which Capstone 6 renamed: see "Capstone API version" in docs/reference/rewriter.md
@@ -171,9 +171,15 @@ def key_b(w):
     return w
 if TARGET == 'android':
     n_keyb = 0
-    for o in range(0, TEXT_END, 4):
-        w = struct.unpack_from('<I', IMG, o)[0]
-        if w >> 24 in (0xd5, 0xd6, 0xd7, 0xda) and (b := key_b(w)) != w: struct.pack_into('<I', IMG, o, b); n_keyb += 1
+    if sys.byteorder == 'little' and TEXT_END >= 4:
+        with memoryview(IMG) as mv, mv[:TEXT_END - (TEXT_END & 3)].cast('I') as words:
+            for idx, w in enumerate(words):
+                if 0xd5000000 <= w < 0xdb000000 and w >> 24 in (0xd5, 0xd6, 0xd7, 0xda) and (b := key_b(w)) != w:
+                    words[idx] = b; n_keyb += 1
+    else:
+        for o in range(0, TEXT_END, 4):
+            w = struct.unpack_from('<I', IMG, o)[0]
+            if w >> 24 in (0xd5, 0xd6, 0xd7, 0xda) and (b := key_b(w)) != w: struct.pack_into('<I', IMG, o, b); n_keyb += 1
     if n_keyb: print(f'{NAME}: {n_keyb} key-A pointer authentication instructions → key B (android: per-thread APIA key)')
 # Key page indices are fixed; the key page content is written by the loader as "actual key number × 8".
 KEYS = {'K18': 508, 'KTLS': 509, 'KTLR': 510, 'KGATE': 511}
@@ -239,6 +245,20 @@ if NAME == 'main':
         print(f'{NAME}: sead\'s frame-rate controller: {lwhy}' if SEAD_LOCKED is not None else f'{NAME}: sead\'s frame-rate controller: no locked path gated ({lwhy}): a game that locks it keeps its own rate')
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
+_tls = threading.local()
+def _get_md_lite():
+    # no details: the x18 scan reads only the operand text
+    c = getattr(_tls, 'md_lite', None)
+    if c is None: c = _tls.md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    return c
+def _get_md_detail():
+    c = getattr(_tls, 'md_detail', None)
+    if c is None: c = Cs(CS_ARCH_ARM64, CS_MODE_ARM); c.detail = True; _tls.md_detail = c
+    return c
+def _get_spin_dec():
+    d = getattr(_tls, 'spin_dec', None)
+    if d is None: d = _tls.spin_dec = {}
+    return d
 patch = bytearray(); fix = []; gates = []; stats = {}
 patch_front, patch_back, PATCH_BASE = patch, bytearray(), PATCH_OFF   # the area emit() writes into and its offset: the front one unless TWO puts a site in the back one
 def use_area(a):
@@ -618,40 +638,64 @@ def acquire_lock_sites(img, ranges):
     dmb ish / dmb ishld (Tears of the Kingdom's and Super Mario Bros. Wonder's locks of this shape all are, which orders them already). Armv8 lets the loads after such a lock be satisfied
     before it is held; the games ran on the Switch's Cortex-A57 without that showing, Apple cores do it, so two threads take the same queue item (Breath of the Wild 1.6.0 main: 412 of this shape counted without the barrier check,
     the job queue pop at main+0x13a0784 ran one job on two threads, see docs/reference/threads.md). Nintendo's own SDK locks use ldaxr"""
+    import sys
     out = []
-    for s, e in ranges:
-        for o in range(s, e - 12, 4):
-            w = struct.unpack_from('<I', img, o)[0]
-            if w & 0xBFFFFC00 != 0x885F7C00: continue
-            c1, st, c2 = struct.unpack_from('<III', img, o + 4)
-            rt, rn, rs, rk = w & 31, w >> 5 & 31, st >> 16 & 31, st & 31
-            cbnz = lambda x, r, back: x & 0x7F00001F == 0x35000000 | r and x >> 5 & 0x7FFFF == 0x80000 - back   # cbnz r, <the ldxr>: back words
-            fenced = o + 20 <= e and struct.unpack_from('<I', img, o + 16)[0] in (0xD5033BBF, 0xD50339BF)   # dmb ish, dmb ishld right after the loop
-            if cbnz(c1, rt, 1) and cbnz(c2, rs, 3) and st & 0xBFE0FC00 == 0x88007C00 and st >> 5 & 31 == rn and rk != 31 and rs not in (rn, rk) and not fenced:
-                out.append(o)
+    def match(w, c1, st, c2, fenced):
+        rt, rn, rs, rk = w & 31, w >> 5 & 31, st >> 16 & 31, st & 31
+        return (c1 & 0x7F00001F == 0x35000000 | rt and c1 >> 5 & 0x7FFFF == 0x7FFFF
+                and c2 & 0x7F00001F == 0x35000000 | rs and c2 >> 5 & 0x7FFFF == 0x7FFFD
+                and st & 0xBFE0FC00 == 0x88007C00 and st >> 5 & 31 == rn and rk != 31 and rs not in (rn, rk) and not fenced)
+    if sys.byteorder == 'little' and len(img) >= 4:
+        with memoryview(img) as mv, mv[:len(img) - (len(img) & 3)].cast('I') as words:
+            for s, e in ranges:
+                if (s & 3) == 0:
+                    for idx in range(s >> 2, (e - 9) >> 2):
+                        w = words[idx]
+                        if w & 0xBFFFFC00 != 0x885F7C00: continue
+                        c1, st, c2 = words[idx + 1], words[idx + 2], words[idx + 3]
+                        fenced = (idx + 5) * 4 <= e and words[idx + 4] in (0xD5033BBF, 0xD50339BF)   # dmb ish, dmb ishld right after the loop
+                        if match(w, c1, st, c2, fenced): out.append(idx << 2)
+                else:
+                    for o in range(s, e - 12, 4):
+                        w = struct.unpack_from('<I', img, o)[0]
+                        if w & 0xBFFFFC00 != 0x885F7C00: continue
+                        c1, st, c2 = struct.unpack_from('<III', img, o + 4)
+                        fenced = o + 20 <= e and struct.unpack_from('<I', img, o + 16)[0] in (0xD5033BBF, 0xD50339BF)
+                        if match(w, c1, st, c2, fenced): out.append(o)
+    else:
+        for s, e in ranges:
+            for o in range(s, e - 12, 4):
+                w = struct.unpack_from('<I', img, o)[0]
+                if w & 0xBFFFFC00 != 0x885F7C00: continue
+                c1, st, c2 = struct.unpack_from('<III', img, o + 4)
+                fenced = o + 20 <= e and struct.unpack_from('<I', img, o + 16)[0] in (0xD5033BBF, 0xD50339BF)
+                if match(w, c1, st, c2, fenced): out.append(o)
     return out
 for o in acquire_lock_sites(IMG, CODE_RANGES):
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr
     stat('acquire_lock')
-md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)   # no details: the x18 scan reads only the operand text
 R18 = re.compile(r'\b[xw]18\b')
 def x18_words(lo, hi):
     """offsets in [lo, hi) of the instructions whose operands name x18 / w18 (as has18). Decoded 16 KB at a time without details, going on after a word capstone cannot decode:
     a third of the time of decoding one word at a time with details (Paper Mario: The Thousand-Year Door main, 437 sites in 300,000 words either way)"""
     out, a = set(), lo
+    c = _get_md_lite()
     while a < hi:
         end = min(hi, a + 0x4000); last = a - 4
-        for addr, size, mn, op in md_lite.disasm_lite(bytes(IMG[a:end]), a):
+        for addr, size, mn, op in c.disasm_lite(bytes(IMG[a:end]), a):
             last = addr
-            if R18.search(op): out.add(addr)
+            if '18' in op and R18.search(op): out.add(addr)
         a = last + 4 if last + 4 >= end else last + 8   # the chunk is done, or the word after the last decoded one is no instruction
     return out
 # The x18 scan and the spin wait search only read the original image, so they can run in worker processes.
 def in_parallel(fn, jobs):
-    """Returns [fn(*job) for job in jobs], computed in forked worker processes.
+    """Returns [fn(*job) for job in jobs], computed in forked worker processes (or a thread pool when DM_IN_PROCESS=1).
     The workers are forked on each call, so they see the module's state as it is at that point."""
     if WORKERS < 2 or len(jobs) < 2:
         return [fn(*job) for job in jobs]
+    if os.environ.get('DM_IN_PROCESS') == '1':
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, len(jobs))) as ex:
+            return list(ex.map(lambda j: fn(*j), jobs))
     with multiprocessing.get_context('fork').Pool(min(WORKERS, len(jobs))) as pool:
         return pool.starmap(fn, jobs)
 
@@ -670,29 +714,59 @@ x18 = find_x18_words()
 kinds = {}
 # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
 SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
+KIND_TOPS = {0xD4, 0xD5, 0xCB}
 spin_cand = {}
-for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
-    w = struct.unpack_from('<I', IMG, o)[0]
-    if w >> 24 in SPIN_TOPS:
-        t = w >> 24
+def _scan_word_slow(o, w, t):
+    if t in SPIN_TOPS:
         if t in (0x16, 0x17): d = ((w & 0x3FFFFFF) - (1 << 26)) * 4
         elif t & 0x7E == 0x36: d = (((w >> 5) & 0x3FFF) - (1 << 14)) * 4 if w & 0x40000 else 4
         elif t == 0x54: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 and not w & 0x10 else 4
         else: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 else 4
         if -SPIN_WIN <= d <= 0: spin_cand.setdefault(o + d, []).append(o)
-    if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF); continue
-    if w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None); continue
-    if w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None); continue
-    if w & 0xFFFFFFE0 == 0xD53BD060: kinds[o] = ('tpidrro_r', None); continue
-    if w & 0xFFFFFFE0 == 0xD53BE020: kinds[o] = ('cntpct', w & 31); continue
-    if w & 0xFFFFFFE0 == 0xD53BE040: kinds[o] = ('cntvct', w & 31); continue
-    # mrs xN, cntfrq_el0: the host CPU's counter rate (24 MHz on Apple silicon, 19.2 MHz on the phone), not the rate of the guest counter the cntpct gate serves (31.25 MHz for an Ounce SDK)
-    if w & 0xFFFFFFE0 == 0xD53BE000: kinds[o] = ('cntfrq', w & 31); continue
-    # mrs xN, ctr_el0 (cache type): the Apple kernel does not expose it to user mode (SIGILL); SDK 16's nn::os::FlushDataCache reads it for the cache line size
-    if w & 0xFFFFFFE0 == 0xD53B0020: kinds[o] = ('ctr', w & 31); continue
-    # sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned, which Horizon allows and Apple's kernel does not (site_sp_align); with x18 it is an x18 site (site_sp)
-    if w & 0xFFE0FFFF == 0xCB2063FF and (w >> 16) & 31 != 18: kinds[o] = ('sp_align', (w >> 16) & 31); continue
-    if o in x18: kinds[o] = ('x18', None)
+    elif t in KIND_TOPS:
+        if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF)
+        elif w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None)
+        elif w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None)
+        elif w & 0xFFFFFFE0 == 0xD53BD060: kinds[o] = ('tpidrro_r', None)
+        elif w & 0xFFFFFFE0 == 0xD53BE020: kinds[o] = ('cntpct', w & 31)
+        elif w & 0xFFFFFFE0 == 0xD53BE040: kinds[o] = ('cntvct', w & 31)
+        elif w & 0xFFFFFFE0 == 0xD53BE000: kinds[o] = ('cntfrq', w & 31)
+        elif w & 0xFFFFFFE0 == 0xD53B0020: kinds[o] = ('ctr', w & 31)
+        elif w & 0xFFE0FFFF == 0xCB2063FF and (w >> 16) & 31 != 18: kinds[o] = ('sp_align', (w >> 16) & 31)
+if sys.byteorder == 'little' and len(IMG) >= 4:
+    with memoryview(IMG) as mv, mv[:len(IMG) - (len(IMG) & 3)].cast('I') as words:
+        for s, e in CODE_RANGES:
+            if (s & 3) == 0 and (e & 3) == 0:
+                for idx in range(s >> 2, e >> 2):
+                    w = words[idx]; t = w >> 24
+                    if t in SPIN_TOPS:
+                        o = idx << 2
+                        if t in (0x16, 0x17): d = ((w & 0x3FFFFFF) - (1 << 26)) * 4
+                        elif t & 0x7E == 0x36: d = (((w >> 5) & 0x3FFF) - (1 << 14)) * 4 if w & 0x40000 else 4
+                        elif t == 0x54: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 and not w & 0x10 else 4
+                        else: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 else 4
+                        if -SPIN_WIN <= d <= 0: spin_cand.setdefault(o + d, []).append(o)
+                    elif t in KIND_TOPS:
+                        o = idx << 2
+                        if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF)
+                        elif w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None)
+                        elif w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None)
+                        elif w & 0xFFFFFFE0 == 0xD53BD060: kinds[o] = ('tpidrro_r', None)
+                        elif w & 0xFFFFFFE0 == 0xD53BE020: kinds[o] = ('cntpct', w & 31)
+                        elif w & 0xFFFFFFE0 == 0xD53BE040: kinds[o] = ('cntvct', w & 31)
+                        # mrs xN, cntfrq_el0: the host CPU's counter rate (24 MHz on Apple silicon, 19.2 MHz on the phone), not the rate of the guest counter the cntpct gate serves (31.25 MHz for an Ounce SDK)
+                        elif w & 0xFFFFFFE0 == 0xD53BE000: kinds[o] = ('cntfrq', w & 31)
+                        # mrs xN, ctr_el0 (cache type): the Apple kernel does not expose it to user mode (SIGILL); SDK 16's nn::os::FlushDataCache reads it for the cache line size
+                        elif w & 0xFFFFFFE0 == 0xD53B0020: kinds[o] = ('ctr', w & 31)
+                        # sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned, which Horizon allows and Apple's kernel does not (site_sp_align); with x18 it is an x18 site (site_sp)
+                        elif w & 0xFFE0FFFF == 0xCB2063FF and (w >> 16) & 31 != 18: kinds[o] = ('sp_align', (w >> 16) & 31)
+            else:
+                for o in range(s, e, 4):
+                    w = struct.unpack_from('<I', IMG, o)[0]; _scan_word_slow(o, w, w >> 24)
+else:
+    for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
+        w = struct.unpack_from('<I', IMG, o)[0]; _scan_word_slow(o, w, w >> 24)
+for o in x18: kinds.setdefault(o, ('x18', None))
 
 # Take the instruction table per function, find the windows and jump tables
 import bisect
@@ -1471,8 +1545,11 @@ SPIN_BAD = {'bl', 'blr', 'br', 'ret', 'eret', 'svc', 'hvc', 'smc', 'brk', 'hlt',
             'tlbi', 'drps', 'dcps1', 'dcps2', 'dcps3', 'blraa', 'blrab', 'blraaz', 'blrabz', 'braa', 'brab', 'braaz', 'brabz', 'retaa', 'retab', 'eretaa', 'eretab'}
 spin_dec = {}
 def spin_ins(a):
-    if a not in spin_dec: spin_dec[a] = next(md.disasm(bytes(IMG[a:a + 4]), a), None)
-    return spin_dec[a]
+    dec = _get_spin_dec() if '_get_spin_dec' in globals() else spin_dec
+    if a not in dec:
+        c = _get_md_detail() if '_get_md_detail' in globals() else md
+        dec[a] = next(c.disasm(bytes(IMG[a:a + 4]), a), None)
+    return dec[a]
 def spin_norm(n):
     n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
     if n in ('wzr', 'xzr'): return None
@@ -1606,7 +1683,7 @@ def spin_region(T, bes):
         old = spin_region1(T, bes, set(), False)   # the region without stores, which the search took before: the wider one only when it covers its back-edges
         return g if isinstance(g, dict) and (not old or old['valid'] <= g['valid']) else old
     finally:
-        spin_dec.clear()
+        (_get_spin_dec() if '_get_spin_dec' in globals() else spin_dec).clear()
 def spin_region1(T, bes, ban, stores):
     hi = max(bes)
     nodes, back, bad, inner = {}, set(), set(), set()
