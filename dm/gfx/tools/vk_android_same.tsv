@@ -12,4 +12,5 @@ bdf12a2caade	e38a586a8a89	the translator library checked by its source tree (xla
 d167a5a59651	706d0c7262fa	ports of 2026-11-24 (upstream nxnative 2f0210db nested Else/If, f856c78d xlate_inputs in the lock, Banana #467 query_dim3, #534 DMSH_VK_ABSENT_FILE; translator dlls rebuilt; a DMSH_CHAIN change, ac2d952ab7d6 to 96b5e74c34b6): full Ocarina of Time build 2026-11-24 (42,847 shaders), dmsh_vk.lib identical but the header chain field (22 bytes), index.json identical but its chain ids, inputs.tsv byte-identical
 89d28af00910	706d0c7262fa	dmsh_build.py takes a missing shader_map.tsv.conflicts.tsv as an empty table (Ocarina of Time's profile has none; its Mac build stopped there); a DMSH_CHAIN change, 96b5e74c34b6 to a9160a58c59b: full Ocarina of Time build 2026-11-24 (42,847 shaders), dmsh_vk.lib identical but the header chain fields (bytes 9-36), index.json identical but its chain ids, inputs.tsv byte-identical
 28e8d6d73848	d1a6c041f578	sharded multi-process worker mode (DMSH_VK_SHARD/DMSH_VK_PHASE, zero SPIR-V/library output change)
+50d4da276932	d1a6c041f578	fix_texel_pointer_formats deduplicates existing OpTypeImage (zero change to passing shaders)
 

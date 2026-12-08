@@ -2456,21 +2456,32 @@ def fix_texel_pointer_formats(m):
         if m.op(st) == OP_TYPE_FLOAT: fmt = 3
         elif (it := m.int_type(st)): fmt = (34 if it[1] else 40) if it[0] == 64 else (24 if it[1] else 33)
         else: continue
-        if cur not in other_imgs:
+        target_ops = [*img_ins[2:8], fmt, *img_ins[9:]]
+        existing_img = next((tid for tid, ins in m.types.items() if ins[0] & 0xffff == OP_TYPE_IMAGE and tid != cur and ins[2:] == target_ops), None)
+        if cur not in other_imgs and existing_img is None:
             img_ins[8] = fmt; fixed += 1
         else:
-            new_img = m.add_type(OP_TYPE_IMAGE, *img_ins[2:8], fmt, *img_ins[9:])
-            made.add(new_img); cur_t = new_img
+            if existing_img is not None:
+                new_img = existing_img
+            else:
+                new_img = m.add_type(OP_TYPE_IMAGE, *target_ops)
+                made.add(new_img)
+            cur_t = new_img
             for arr in reversed(chain):
+                prev = set(m.types)
                 cur_t = m.add_type(OP_TYPE_ARRAY, cur_t, arr[3]) if arr[0] & 0xffff == OP_TYPE_ARRAY else m.add_type(OP_TYPE_RUNTIME_ARRAY, cur_t)
-                made.add(cur_t)
+                if cur_t not in prev: made.add(cur_t)
+            prev = set(m.types)
             new_ptr = m.add_type(OP_TYPE_POINTER, sc, cur_t)
+            if new_ptr not in prev: made.add(new_ptr)
+            prev = set(m.types)
             p_elem = m.add_type(OP_TYPE_POINTER, sc, new_img)
-            made |= {new_ptr, p_elem}
+            if p_elem not in prev: made.add(p_elem)
             for x in m.ins:
                 op = x[0] & 0xffff
                 if op == OP_VARIABLE and x[2] == vid: x[1] = new_ptr
                 elif op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and x[3] == vid and x[1] != p_elem: x[1] = p_elem
+                elif op == OP_LOAD and x[1] == cur and root_var(x[3]) == vid: x[1] = new_img
             m.vars[vid] = (new_ptr, sc)
             fixed += 1
     if made: types_before_globals(m, made)

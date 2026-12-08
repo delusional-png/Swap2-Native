@@ -157,6 +157,44 @@ TEXEL_PTR = '''
 '''
 
 
+TEXEL_PTR_DUP = '''
+               OpCapability Shader
+               OpCapability StorageImageExtendedFormats
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %img_r32 %img
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %img_r32 DescriptorSet 0
+               OpDecorate %img_r32 Binding 0
+               OpDecorate %img DescriptorSet 0
+               OpDecorate %img Binding 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %v2i = OpTypeVector %uint 2
+        %v4u = OpTypeVector %uint 4
+   %imgt_r32 = OpTypeImage %uint 2D 0 0 0 2 R32ui
+  %imgt_rg32 = OpTypeImage %uint 2D 0 0 0 2 Rg32ui
+   %pimg_r32 = OpTypePointer UniformConstant %imgt_r32
+  %pimg_rg32 = OpTypePointer UniformConstant %imgt_rg32
+       %ptex = OpTypePointer Image %uint
+    %img_r32 = OpVariable %pimg_r32 UniformConstant
+        %img = OpVariable %pimg_rg32 UniformConstant
+         %c0 = OpConstant %uint 0
+         %c1 = OpConstant %uint 1
+      %coord = OpConstantComposite %v2i %c0 %c0
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+     %ld_r32 = OpLoad %imgt_r32 %img_r32
+       %v_32 = OpImageRead %v4u %ld_r32 %coord
+        %ptr = OpImageTexelPointer %ptex %img %coord %c0
+        %res = OpAtomicUMax %uint %ptr %c1 %c0 %c1
+    %ld_rg32 = OpLoad %imgt_rg32 %img
+       %v_rg = OpImageRead %v4u %ld_rg32 %coord
+               OpReturn
+               OpFunctionEnd
+'''
+
+
 @unittest.skipUnless(shutil.which('spirv-as') and shutil.which('spirv-val'), 'needs SPIRV-Tools')
 class ImageOps(unittest.TestCase):
     def test_sample_and_fetch_offsets_lowered(self):
@@ -208,6 +246,21 @@ class ImageOps(unittest.TestCase):
             self.assertIn('OpImageTexelPointer-04658', r.stdout + r.stderr)
             m = spv.Module((d / 'a.spv').read_bytes())
             self.assertEqual(spv.fix_texel_pointer_formats(m), 1)
+            (d / 'b.spv').write_bytes(m.data())
+            r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', str(d / 'b.spv')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(spv.fix_texel_pointer_formats(spv.Module(m.data())), 0)
+
+    def test_texel_pointer_dedup_existing_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); (d / 'a.spvasm').write_text(TEXEL_PTR_DUP)
+            subprocess.run(['spirv-as', '--target-env', 'vulkan1.3', str(d / 'a.spvasm'), '-o', str(d / 'a.spv')], check=True)
+            r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', str(d / 'a.spv')], capture_output=True, text=True)
+            self.assertIn('OpImageTexelPointer-04658', r.stdout + r.stderr)
+            m = spv.Module((d / 'a.spv').read_bytes())
+            self.assertEqual(spv.fix_texel_pointer_formats(m), 1)
+            img_ops = [tuple(ins[2:]) for ins in m.ins if ins[0] & 0xffff == spv.OP_TYPE_IMAGE]
+            self.assertEqual(len(img_ops), len(set(img_ops)), f'duplicate OpTypeImage declarations: {img_ops}')
             (d / 'b.spv').write_bytes(m.data())
             r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', str(d / 'b.spv')], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
