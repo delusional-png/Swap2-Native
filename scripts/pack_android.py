@@ -536,6 +536,13 @@ def map_keys(path):
     with open(path) as f: return {c[3] for c in (l.rstrip('\n').split('\t') for l in f) if len(c) > 4 and c[0].endswith('.bin')}
 
 
+def optional_dlc_keys(path):
+    """The keys of a shader_map.tsv whose source belongs to add-on content (/aoc/...)."""
+    with open(path) as f:
+        return {c[3] for c in (l.rstrip('\n').split('\t') for l in f)
+                if len(c) > 4 and c[0].endswith('.bin') and (c[4].startswith('/aoc/') or c[4].startswith('aoc/'))}
+
+
 def split_shaders(a, g, vdir, pkg, parts=None, nros=None):   # parts: the version's (romfs, exefs) when they are not vdir's own (pack_dump.version_part); nros: collected_nros
     """The Switch shader package from the dump, as the phone's split step makes it (the version's romfs and main, android/app PackService "split"): shader_split.py into
     <pkg> (written beside it, then renamed, so a stopped split leaves no half package). Its tables go beside the package. The library is the profile's (its shader_map.tsv
@@ -555,7 +562,8 @@ def split_shaders(a, g, vdir, pkg, parts=None, nros=None):   # parts: the versio
     if (g.dir / 'shader_map.tsv').is_file():
         want, have = map_keys(g.dir / 'shader_map.tsv'), map_keys(tmp / 'shader_map.tsv')
         missing = sorted(want - have)
-        if hard := [k for k in missing if k not in optional_keys(g)]:
+        opt = optional_keys(g) | optional_dlc_keys(g.dir / 'shader_map.tsv')
+        if hard := [k for k in missing if k not in opt]:
             raise Error(f'the dump\'s shaders lack {len(hard)} of the {len(want)} in the profile\'s shader_map.tsv (e.g. {", ".join(hard[:3])}): the dump is of another version '
                         f'or incomplete, and the profile\'s shader library cannot be built from it (the split is in {tmp})')
         for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'):
@@ -583,7 +591,8 @@ def pack_shaders(a, g, work, out, vdir, parts=None):
         py = shader_python(a.shader_python)
         print(f'shaders: building the Vulkan library {lib} from {pkg} with {py} (J={a.J}; about 10 minutes on DKB)', flush=True)
         (work / 'android-shaders' / 'work').mkdir(parents=True, exist_ok=True)
-        env = child_env(DM_GAME=g.id, J=str(a.J), WORK=str(work / 'android-shaders' / 'work'))
+        env = child_env(DM_GAME=g.id, J=str(a.J), WORK=str(work / 'android-shaders' / 'work'),
+                        **({'DMSH_VK_ABSENT_FILE': str(pkg / '_absent.tsv')} if (pkg / '_absent.tsv').is_file() else {}))
         r = subprocess.run([py, str(VK_BUILD), '--target', 'vulkan', str(pkg), str(cache)], env=env)
         if r.returncode: raise Error(f'vk_android_build.py exit code {r.returncode} (a package that lacks the profile\'s shaders stops it: delete {pkg} and the split runs again)')
         if not library_current(lib, g): raise Error(f'vk_android_build.py finished but {lib} is not a full library of {g.id} with the current inputs')
@@ -602,9 +611,11 @@ def pack_shaders(a, g, work, out, vdir, parts=None):
 
 
 def commit():   # the packer's commit; DM_PACKER_COMMIT when the repository's tool has none (the phone: no git there, the app passes the commit it was built from)
+    if os.environ.get('DM_IN_PROCESS') or os.environ.get('DM_PACKER_COMMIT'):
+        return os.environ.get('DM_PACKER_COMMIT') or 'unknown'
     try: r = subprocess.run(['git', '-C', str(REPO), 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True).stdout.strip()
     except OSError: r = ''
-    return r or os.environ.get('DM_PACKER_COMMIT') or 'unknown'
+    return r or 'unknown'
 
 
 def main():
@@ -623,6 +634,7 @@ def main():
     ap.add_argument('--in-process', action='store_true', help='run the rewriter in this process, no subprocesses (the phone\'s packer); the shader library must be current or left out')
     ap.add_argument('--mods', type=Path, default=os.environ.get('DM_MODS_DIR') or None, help='the mods folder: <DIR>/<title ID>/<mod>/exefs/<build ID>.ips or .pchtxt, applied before the rewrite (default: DM_MODS_DIR)')
     a = ap.parse_args()
+    if a.in_process: os.environ['DM_IN_PROCESS'] = '1'
     folder = a.game.resolve()
     try:
         try: import capstone, lz4.block   # noqa: F401  (patch_nso.py needs both; checked here so a missing one fails before any work)

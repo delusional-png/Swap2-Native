@@ -149,5 +149,27 @@ class RunInProcessPatchFront(unittest.TestCase):
             if old_front is not None: os.environ['DM_PATCH_FRONT'] = old_front
 
 
+class Step5InProcess(unittest.TestCase):
+    def test_commit_in_process_does_not_spawn_git(self):
+        saved_in = os.environ.get('DM_IN_PROCESS')
+        saved_cm = os.environ.get('DM_PACKER_COMMIT')
+        os.environ['DM_IN_PROCESS'] = '1'
+        os.environ['DM_PACKER_COMMIT'] = 'abc123def456'
+        try:
+            def forbid(*a, **k):
+                raise AssertionError('subprocess.run must not be called in --in-process mode')
+            old_run = pack_android.subprocess.run
+            pack_android.subprocess.run = forbid
+            try:
+                self.assertEqual(pack_android.commit(), 'abc123def456')
+            finally:
+                pack_android.subprocess.run = old_run
+        finally:
+            if saved_in is None: os.environ.pop('DM_IN_PROCESS', None)
+            else: os.environ['DM_IN_PROCESS'] = saved_in
+            if saved_cm is None: os.environ.pop('DM_PACKER_COMMIT', None)
+            else: os.environ['DM_PACKER_COMMIT'] = saved_cm
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -36,19 +36,9 @@ jobs:
           fi
           echo "sdk.dir=$ANDROID_HOME" > android/app/local.properties
       - name: Debug signing key
-        env:
-          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          mkdir -p ~/.android
-          if [ -n "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
-            printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > ~/.android/debug.keystore
-          elif [ ! -f ~/.android/debug.keystore ]; then
-            keytool -genkeypair -keystore ~/.android/debug.keystore \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 36500 \
-              -dname "CN=Android Debug,O=Android,C=US" -storetype PKCS12
-          fi
-          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          test -f android/app/debug.keystore
+          keytool -list -keystore android/app/debug.keystore -storepass android -alias androiddebugkey
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
@@ -101,11 +91,11 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             VER_ARG="-PnxVersion=${GITHUB_REF_NAME#v}"
           fi
-          ./gradlew -PnxVersionCode=${{ github.run_number }} $VER_ARG --build-cache apk
+          ./gradlew $VER_ARG --build-cache apk
           APK=$(ls out/*.apk | head -n 1)
           [ -n "$APK" ] && [ -f "$APK" ]
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
-          "$APKSIGNER" verify --verbose "$APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
           ccache -s
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

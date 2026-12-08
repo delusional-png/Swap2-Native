@@ -32,13 +32,15 @@ if (nxApp && nxPlay) throw new GradleException('nxApp and nxPlay build different
 def nxLive = providers.gradleProperty('nxLive').getOrElse('false') == 'true'
 if (nxLive && (nxPlay || nxApp)) throw new GradleException('nxLive builds the release app: give neither nxPlay nor nxApp')
 def nxVersion = providers.gradleProperty('nxVersion').getOrElse('0.1-bringup')
-def nxVersionCode = providers.gradleProperty('nxVersionCode').getOrElse('1') as int
+def gitOut = { List<String> a -> try { providers.exec { commandLine(['git'] + a); ignoreExitValue = true }.standardOutput.asText.get().trim() } catch (Exception e) { '' } }
+def commitEpoch = (gitOut(['show', '-s', '--format=%ct', 'HEAD']) ?: '0') as long
+def minVersionCode = commitEpoch > 1700000000L ? (int) (commitEpoch - 1700000000L) : 100000
+def nxVersionCode = Math.max(minVersionCode, providers.gradleProperty('nxVersionCode').getOrElse('0') as int)
 def signStore = System.getenv('NX_SIGN_STORE'), signAlias = System.getenv('NX_SIGN_ALIAS'), signPass = System.getenv('NX_SIGN_PASS')
 if (nxLive && !(signStore && signAlias && signPass && new File(signStore).isFile()))
     throw new GradleException('nxLive needs the release key: NX_SIGN_STORE (an existing keystore), NX_SIGN_ALIAS and NX_SIGN_PASS')
 def nxLabel = providers.gradleProperty('nxLabel').getOrElse(nxApp ? "Swap2-Native $nxApp" : '')
 // The build tag the launcher shows over the game and in its main screen, and writes as the first line of each game log: branch@commit[+dirty] and the build time
-def gitOut = { List<String> a -> try { providers.exec { commandLine(['git'] + a); ignoreExitValue = true }.standardOutput.asText.get().trim() } catch (Exception e) { '' } }
 def commit = gitOut(['rev-parse', '--short=12', 'HEAD'])
 def branch = gitOut(['rev-parse', '--abbrev-ref', 'HEAD'])
 def dirty = gitOut(['status', '--porcelain', '--untracked-files=no']) ? '+dirty' : ''
@@ -204,11 +206,18 @@ android {
         debug { manifest.srcFile 'src/ondevice/AndroidManifest.xml' }
     }
     signingConfigs {
+        dev {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
         if (nxLive) live { storeFile file(signStore); storePassword signPass; keyAlias signAlias; keyPassword signPass }
     }
     buildTypes {
         debug {
             jniDebuggable true
+            signingConfig signingConfigs.dev
             externalNativeBuild {
                 cmake {
                     arguments '-DNX_SD8G3_OPT=OFF'
@@ -218,7 +227,7 @@ android {
         release {
             minifyEnabled false
             debuggable !nxLive       // bring-up builds: run-as and the app's files stay reachable over adb; the release is not debuggable
-            signingConfig nxLive ? signingConfigs.live : signingConfigs.debug
+            signingConfig nxLive ? signingConfigs.live : signingConfigs.dev
             externalNativeBuild {
                 cmake {
                     arguments '-DNX_SD8G3_OPT=ON'

@@ -515,6 +515,8 @@ public final class PackService extends Service {
         File split = new File(od, "split"), splitTmp = new File(od, "split.tmp"), splitScan = j.splitScan(this), xlate = new File(od, "xlate"), lib = new File(od, "lib");
         String tool;
         String[] argv;
+        String absentNote = null;
+        PackEngine.setenv("DMSH_VK_ABSENT_FILE", "");
         // The tools' arguments: the in-process forms (pack_android.py --in-process: the rewriter in the same Python; shader_split.py with J=1 below: no process pool;
         // vk_android_build.py with the translator and the validator as libraries, XLATE / SPIRV_VAL below; the app's process must not fork, ONDEVICE.md "No subprocesses").
         // The split is resumable by RomFS file: its scan results are kept in the app's own storage (Job.splitScan, DM_SPLIT_RESUME, shader_split.py ScanCache) and a rerun scans only the files
@@ -543,8 +545,10 @@ public final class PackService extends Service {
                     j.stepState("split", "pending");
                     return "interrupted";
                 }
-                String bad = splitMatchesProfile(j, split);
+                String[] matchNote = new String[1];
+                String bad = splitMatchesProfile(j, split, matchNote);
                 if (bad != null) return bad;
+                absentNote = matchNote[0];
                 tool = "dm/gfx/tools/vk_android_build.py";
                 argv = new String[] {"--target", "vulkan", new File(split, "pkg").getPath(), lib.getPath()};
                 break;
@@ -563,6 +567,7 @@ public final class PackService extends Service {
                 + tool + " " + String.join(" ", argv) + "\n";
         Files.write(log.toPath(), head.getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         if (s.equals("shaders")) {   // a failed shader's kept result would fail every Retry the same way: those shaders are translated again (ShaderResults)
+            if (absentNote != null) Files.write(log.toPath(), (absentNote + "\n").getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND);
             List<ShaderResults.Failed> again = ShaderResults.dropFailed(xlate);
             StringBuilder b = new StringBuilder();
             for (ShaderResults.Failed f : again) b.append("[retry] translating again, it failed before: ").append(f).append('\n');
@@ -680,16 +685,39 @@ public final class PackService extends Service {
     }
 
     /**
-     * null when the split found the shaders the app's profile lists (its shader_map.tsv byte for byte, as a Mac split of the same dump does), else what to do.
-     * vk_android_build.py builds the keys of the profile's map from the split's package: another map means a dump with other shaders (modified, or incomplete).
+     * null when the split found the shaders the app's profile lists (exact shader_map.tsv or a non-empty clean subset missing only optional DLC rows), else what to do.
+     * Absent optional keys are written to split/pkg/_absent.tsv and handed to vk_android_build.py via DMSH_VK_ABSENT_FILE.
      */
-    private String splitMatchesProfile(Job j, File split) {
+    private String splitMatchesProfile(Job j, File split, String[] noteOut) {
         if (engine.simulated()) return null;
         File have = new File(split, "shader_map.tsv");
+        File absentFile = new File(split, "pkg/_absent.tsv");
+        String reason;
         try {
             File extMap = new File(Profile.userDir(), j.titleId() + "/shader_map.tsv");
             File want = extMap.isFile() ? extMap : new File(PackNative.repo(), "dm/games/" + j.titleId() + "/shader_map.tsv");
-            if (java.util.Arrays.equals(Files.readAllBytes(want.toPath()), Files.readAllBytes(have.toPath()))) return null;
+            ShaderMapCheck.Result r = ShaderMapCheck.check(want, have);
+            if (r.ok) {
+                if (!r.absentKeys.isEmpty()) {
+                    File tmp = new File(split, "pkg/_absent.tsv.tmp");
+                    StringBuilder sb = new StringBuilder();
+                    for (String k : r.absentKeys) sb.append(k).append('\n');
+                    Files.write(tmp.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+                    if (!tmp.renameTo(absentFile)) {
+                        Files.write(absentFile.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+                        tmp.delete();
+                    }
+                    PackEngine.setenv("DMSH_VK_ABSENT_FILE", absentFile.getPath());
+                    String note = "shaders: " + r.absentKeys.size() + " optional/DLC shader(s) absent from dump ("
+                            + r.haveCount + " of " + r.wantCount + "); listed in " + absentFile.getPath();
+                    Log.i(TAG, note);
+                    if (noteOut != null && noteOut.length > 0) noteOut[0] = note;
+                } else {
+                    absentFile.delete();
+                }
+                return null;
+            }
+            reason = r.error;
         } catch (IOException | RuntimeException | UnsatisfiedLinkError e) {
             return "cannot compare the dump's shaders with the app's list: " + e.getMessage();
         }
@@ -698,7 +726,7 @@ public final class PackService extends Service {
         j.stepState("split", "pending");
         stepCode = GameFlow.DUMP;
         return "the dump's shaders are not the ones this app knows for " + j.name() + " (" + Profile.versionName(j.version()) + ", " + have.getName()
-                + " differs). The dump may be incomplete or modified: dump the game again, then Retry";
+                + " differs: " + reason + "). The dump may be incomplete or modified: dump the game again, then Retry";
     }
 
     /** Reads the step's log as it grows: progress lines into the job, the last [RED] line for a failure's message */

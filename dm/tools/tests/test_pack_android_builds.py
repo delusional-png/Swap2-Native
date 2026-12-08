@@ -89,6 +89,26 @@ class SplitAbsent(unittest.TestCase):
         with self.assertRaises(pa.Error) as e: self.run_split(['k1'], ['k3'])
         self.assertIn('lack 1 of the 3', str(e.exception))
 
+    def test_dlc_aoc_keys_are_optional(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        prof = root / 'profile'; prof.mkdir()
+        (prof / 'shader_map.tsv').write_text(
+            '# map\npackage\tindex\tstage\tdm_ctl_sha16\tsource\n'
+            'cs_x.bin\t0\tcompute\tk1\t/re_chunk_000.pak#1\n'
+            'cs_other.bin\t0\tcompute\tk_dlc\t/aoc/1/re_dlc_000.pak#1\n'
+        )
+        g = Profile('main', {}); g.dir = prof; g.id = '0000000000000000'
+        def fake_run(cmd, env=None):
+            Path(cmd[4]).mkdir(parents=True)
+            Path(cmd[5]).write_text('# map\npackage\tindex\tstage\tdm_ctl_sha16\tsource\ncs_x.bin\t0\tcompute\tk1\t/re_chunk_000.pak#1\n')
+            for f in cmd[6:]: Path(f).write_text('')
+            return type('R', (), {'returncode': 0})()
+        args = type('A', (), {'shader_python': None})()
+        pkg = root / 'pkg'
+        with mock.patch.object(pa.subprocess, 'run', fake_run), mock.patch.object(pa, 'shader_python', lambda *a, **k: 'python'), mock.patch.object(pa, 'child_env', lambda **k: {}):
+            pa.split_shaders(args, g, root / 'v', pkg, (root / 'romfs', root / 'exefs'))
+        self.assertEqual((pkg / '_absent.tsv').read_text(), 'k_dlc\n')
+
 
 class SplitForwardsJobs(unittest.TestCase):
     """pack_android.py split_shaders forwards -J to shader_split.py as J (#482)"""
