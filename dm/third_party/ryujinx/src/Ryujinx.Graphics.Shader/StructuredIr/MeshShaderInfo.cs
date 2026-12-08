@@ -14,11 +14,10 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
     //   the per-vertex planes, mesh: one 0x80-byte plane per output component in chunks of 32 vertices (vertex v, plane p at (v / 32) x planes x 0x80 + p x 0x80 +
     //     (v % 32) x 4), then the per-primitive values in chunks of 32 primitives (primitive t, value n at PrimitiveBaseWord x 4 + (t / 32) x values x 0x80 + n x 0x80 +
     //     (t % 32) x 4). Its stores go straight into the mesh outputs (CodeGenContext.MeshPlaneStore); the memory itself is one word nothing reads
-    //   the primitive area, mesh: byte 3 the primitive count, 4 + n t ... primitive t's n vertex indices (n = PrimitiveVertices, the topology: 3 triangles, 1 points,
-    //     as Zelda's point mesh 2582bd7ea6490d33 stores one byte per primitive at 4 + t). One word per byte (each store a whole word, so no byte merging between
-    //     invocations), PrimitiveWords words, addresses masked
+    //   the primitive area, mesh: byte 3 the primitive count, 4 + n t ... primitive t's n vertex indices (n = PrimitiveVertices: 3 for triangles, 1 for points: Zelda: Ocarina
+    //     of Time's point meshes store one byte at 4 + t). One word per byte (each store a whole word, so no byte merging between invocations), PrimitiveWords words, addresses masked
     // The layout (IGpuAccessor.QueryMeshShaderLayout, the job's "mesh"): max vertices, max primitives, payload bytes, the per-vertex plane codes in the order of the
-    // planes (the SPH's output map in attribute-address order: 132 the point size, 0-3 position x y z w, 4 + 4 g + c generic g component c), then optionally -1 and the per-primitive value codes (same numbering,
+    // planes (the SPH's output map in attribute order: PointSizePlane the point size, 0-3 position x y z w, 4 + 4 g + c generic g component c), then optionally -1 and the per-primitive value codes (same numbering,
     // generic only; -3 for a value the program writes that no output takes: the count sets the chunk stride, values x 0x80), then optionally -2 and the generic locations to declare as per-vertex outputs although the program writes none of their components (the
     // pixel shader reads them: they hold (0, 0, 0, 1))
     class MeshShaderInfo
@@ -28,7 +27,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         // A per-primitive value no output takes (its stores are dropped)
         public const int NoOutput = -3;
 
-        // The point size plane (OmapSystemValuesB bit 3, attribute 0x6c: before position in the planes' order); per vertex only
+        // The point size's plane code (the SPH output map's system value at attribute 0x6c, byte 0x35 bit 3, which comes before position); per vertex only
         public const int PointSizePlane = 4 + 4 * 32;
 
         public bool IsTask { get; }
@@ -41,10 +40,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public int[] PrimitivePlanes { get; }
         public int[] PadLocations { get; }
 
-        // Vertices per output primitive: 3 triangles, 1 points (IGpuAccessor.QueryMeshShaderTopology)
-        public int PrimitiveVertices { get; }
-
         public int PrimitiveWords { get; }
+
+        // Vertices per output primitive (IGpuAccessor.QueryMeshShaderTopology, the control section's +0x5f): 3 triangles, 1 points
+        public int PrimitiveVertices { get; }
+        public bool Points => IsMesh && PrimitiveVertices == 1;
 
         // A mesh program's GL depth rewrite (IGpuAccessor.QueryMeshShaderGlDepthSpecId): the SpecId of its bool constant, -1 for none
         public int GlDepthSpecId { get; init; } = -1;
@@ -90,21 +90,21 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     throw new NotSupportedException($"mesh layout with a plane code out of range or repeated ({string.Join(", ", layout)})");
                 }
 
+                if (PrimitiveVertices is not (1 or 3))
+                {
+                    throw new NotSupportedException($"mesh program with {PrimitiveVertices} vertices per primitive (job \"mesh_topology\": 1 points, 3 triangles)");
+                }
+
+                // A point's size is the program's to write (VK_EXT_mesh_shader without maintenance5: a point mesh writes PointSize); a point program that writes none would
+                // take NVN's point size state, which the library does not know
+                if (Points && !Planes.Contains(PointSizePlane))
+                {
+                    throw new NotSupportedException($"point mesh program without a point size plane ({string.Join(", ", layout)})");
+                }
+
                 if (VertexLocations.Intersect(PrimitiveLocations).Any())
                 {
                     throw new NotSupportedException($"mesh layout with a generic location both per vertex and per primitive ({string.Join(", ", layout)})");
-                }
-
-                if (PrimitiveVertices is not (1 or 3))
-                {
-                    throw new NotSupportedException($"mesh program with {PrimitiveVertices} vertices per primitive (job \"mesh_topology\": 1 points or 3 triangles)");
-                }
-
-                // Points need their size written (Vulkan without maintenance5): a point program that writes none would take NVN's point size state, which the
-                // program does not know
-                if (PrimitiveVertices == 1 && !Planes.Contains(PointSizePlane))
-                {
-                    throw new NotSupportedException($"point mesh program without a point size plane ({string.Join(", ", layout)})");
                 }
             }
             else if (Planes.Length != 0 || PrimitivePlanes.Length != 0 || PadLocations.Length != 0)

@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using Ryujinx.Graphics.Shader.Translation.Transforms;
 using System;
 using System.Collections.Generic;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
@@ -40,6 +41,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             return functionId;
         }
 
+        // nxnative: a function by its id, null for a function of the shader's own that is not translated yet (SharedMemoryFence reads its callees)
+        public Function GetFunction(int functionId)
+        {
+            return functionId >= 0 && functionId < _functionList.Count ? _functionList[functionId] : null;
+        }
+
         public int GetOrCreateFunctionId(HelperFunctionName functionName, int id)
         {
             int key = (int)functionName | (id << 16);
@@ -76,26 +83,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 HelperFunctionName.ConvertDoubleToFloat => GenerateConvertDoubleToFloatFunction(),
                 HelperFunctionName.ConvertFloatToDouble => GenerateConvertFloatToDoubleFunction(),
-                HelperFunctionName.SharedFence => GenerateSharedFence(),
                 HelperFunctionName.TexelFetchScale => GenerateTexelFetchScaleFunction(),
                 HelperFunctionName.TextureSizeUnscale => GenerateTextureSizeUnscaleFunction(),
+                HelperFunctionName.SharedFence => GenerateSharedFence(),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
-        }
-
-        // nxnative: the fence SharedMemoryFence puts between a shared memory store and a later shared memory load. Here a memory barrier at workgroup scope (OpMemoryBarrier: a fence,
-        // not an execution barrier, so it is valid in divergent code); the dmsh_ name keeps the helper's name in the SPIR-V, and the shader build replaces its body in the Metal source
-        // with a simdgroup-scope fence on threadgroup memory (dmsh_rewrite.py tg_fence), which is what a warp's own order needs: the name and the empty parameter list are the contract
-        public const string SharedFenceName = "dmsh_tg_fence";
-
-        private static Function GenerateSharedFence()
-        {
-            EmitterContext context = new();
-
-            context.GroupMemoryBarrier();
-            context.Return();
-
-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, SharedFenceName, false, 0, 0);
         }
 
         private static Function GenerateConvertDoubleToFloatFunction()
@@ -194,8 +186,6 @@ namespace Ryujinx.Graphics.Shader.Translation
                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
                 HelperFunctionName.Hmma16816F16 => GenerateHmma16816F16(id),
-                HelperFunctionName.SharedAtomicAddF32 => GenerateSharedAtomicFloat(id, Instruction.AtomicAddF32),
-                HelperFunctionName.SharedAtomicAddF16x2 => GenerateSharedAtomicFloat(id, Instruction.AtomicAddF16x2),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
         }
@@ -220,7 +210,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         }
 
         // nxnative: Ampere HMMA.16816 with an f16 accumulator, D (16 x 8) = A (16 x 16) * B (16 x 8) + C, for one warp (Metal SIMD-group). In: the lane, the word
-        // offset of this subgroup's 256-word block of the scratch shared memory `id`, A (4 words), B (2), C (2); returns D's first word, the second through the out argument. Fragments (PTX mma.m16n8k16): lane L, g = L / 4,
+        // offset of this subgroup's 256-word block of the scratch shared memory `id`, A (4 words), B (2), C (2), then TensorPass's flags and A's place in shared memory (the
+        // row address of an LDSM, four matrix offsets, the row stride), which only the Metal rewrite reads; returns D's first word, the second through the out argument. Fragments (PTX mma.m16n8k16): lane L, g = L / 4,
         // t = L % 4; A word r: row g + 8 (r & 1), k 2t + 8 (r >> 1) and + 1; B word r: k 2t + 8 r and + 1 of column g; C / D word r: row g + 8 r, columns 2t, 2t + 1.
         // The block holds A row-major (words 0..127, 8 a row), B transposed (128..191: row n, 8 words of k) and C / D row-major (192..255, 4 a row), so every lane stores its
         // packed words as they are. This body computes D from the block lane by lane; the shader build replaces it in the Metal source (dmsh_build.py, HMMA_MSL) with
@@ -280,11 +271,26 @@ namespace Ryujinx.Graphics.Shader.Translation
             // The next HMMA of this subgroup overwrites the block: every lane has read it by then
             context.SubgroupBarrier();
 
-            context.Copy(Argument(10), d[1]);
+            context.Copy(Argument(TensorPass.HmmaInArguments), d[1]);
 
             context.Return(d[0]);
 
-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, 10, 1);
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, TensorPass.HmmaInArguments, 1);
+        }
+
+        // nxnative: the fence SharedMemoryFence puts between a shared memory store and a later shared memory load. Here a memory barrier at workgroup scope (OpMemoryBarrier: a fence,
+        // not an execution barrier, so it is valid in divergent code); the dmsh_ name keeps the helper's name in the SPIR-V, and the shader build replaces its body in the Metal source
+        // with a simdgroup-scope fence on threadgroup memory (dmsh_rewrite.py tg_fence), which is what a warp's own order needs: the name and the empty parameter list are the contract
+        public const string SharedFenceName = "dmsh_tg_fence";
+
+        private static Function GenerateSharedFence()
+        {
+            EmitterContext context = new();
+
+            context.GroupMemoryBarrier();
+            context.Return();
+
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, SharedFenceName, false, 0, 0);
         }
 
         private static Function GenerateSharedStore8(int id)
@@ -314,7 +320,9 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             context.Return();
 
-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"SharedStore{bitSize}_{id}", false, 2, 0);
+            // nxnative: the dmsh_ name keeps the helper's name in the SPIR-V, and the shader build replaces this compare-and-swap loop in the Metal source with a store of the byte or
+            // half-word (dmsh_build.py, shared_store_msl), which Metal's threadgroup memory takes: the name, the arguments (byte offset, value) and the array are the contract
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"dmsh_shared_store{bitSize}_{id}", false, 2, 0);
         }
 
         private static Function GenerateShuffleFunction(HelperFunctionName functionName, int subgroupSize)
@@ -542,84 +550,25 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private static Operand GenerateSharedAtomicCasLoop(EmitterContext context, Operand wordOffset, int id, Func<Operand, Operand> opCallback)
         {
-            return GenerateCasLoop(
-                context,
-                () => context.Load(StorageKind.SharedMemory, id, wordOffset),
-                (expected, newValue) => context.AtomicCompareAndSwap(StorageKind.SharedMemory, id, wordOffset, expected, newValue),
-                opCallback);
-        }
-
-        // nxnative: a read-modify-write as a compare-and-swap loop that loads the word once and retries with the value the failed CAS returned, not with a new load (Lichii
-        // PR #206: a loop that reloaded with a plain load lost the device in Zelda: Ocarina of Time's autosave; a plain load may keep reading a stale copy of the word that
-        // the CAS, which goes to the coherent point, never refreshes, and then never sees its expected value). Returns the old value, the one the successful CAS replaced.
-        // Only for helper function bodies, which are not in SSA form: `expected` is assigned twice and the structurizer keeps it as a variable. Each iteration first copies
-        // it into `current`, so the loop condition (propagated into the branch) reads a value that is not reassigned before the branch
-        public static Operand GenerateCasLoop(
-            EmitterContext context,
-            Func<Operand> load,
-            Func<Operand, Operand, Operand> compareAndSwap,
-            Func<Operand, Operand> opCallback)
-        {
-            Operand expected = Local();
-
-            context.Copy(expected, load());
-
             Operand lblLoopHead = Label();
+            Operand oldValue = Local();
+            context.Copy(oldValue, context.Load(StorageKind.SharedMemory, id, wordOffset));
 
             context.MarkLabel(lblLoopHead);
 
-            Operand current = context.Copy(expected);
-            Operand newValue = opCallback(current);
+            Operand newValue = opCallback(oldValue);
 
-            Operand casResult = compareAndSwap(current, newValue);
+            Operand casResult = context.AtomicCompareAndSwap(StorageKind.SharedMemory, id, wordOffset, oldValue, newValue);
 
-            Operand casFail = context.ICompareNotEqual(casResult, current);
-
-            context.Copy(expected, casResult);
+            Operand casFail = context.ICompareNotEqual(casResult, oldValue);
+            // nxnative: a retry takes the value the exchange returned, not a new plain load: a plain reload can read a stale line, so the exchange never matches and the loop
+            // spins (uncraftablexd, PR #1796). A helper function's locals may be assigned more than once; the main program's sites keep their plain reload, as the Optimizer's
+            // PropagateCopy takes a local there as single-assignment
+            context.Copy(oldValue, casResult);
 
             context.BranchIfTrue(lblLoopHead, casFail);
 
-            return current;
-        }
-
-        // nxnative: the word a float atomic (Instruction.AtomicAddF32, AtomicAddF16x2) writes over memValue, both 32-bit words. F32 (.FTZ.RN): denormal inputs and the
-        // result are flushed to a signed zero, the add rounds to nearest even. F16x2 keeps f16 subnormals (PTX: atom/red .add.f16x2 require .noftz; only .add.f32 flushes,
-        // so Ryujinx's name F16x2FtzRn does not mean a flush): each half is added in f32, where UnpackHalf2x16 makes f16 subnormals exact, and rounded back to f16 by
-        // PackHalf2x16. An f16 + f16 sum in f32 never lands on an f16 tie, so that one rounding gives the hardware's RN result
-        public static Operand GenerateAtomicFloatOp(EmitterContext context, Instruction inst, Operand memValue, Operand value)
-        {
-            if ((inst & Instruction.Mask) == Instruction.AtomicAddF32)
-            {
-                return FlushF32(context, context.FPAdd(FlushF32(context, memValue), FlushF32(context, value)));
-            }
-
-            Operand low = context.FPAdd(context.UnpackHalf2x16Low(memValue), context.UnpackHalf2x16Low(value));
-            Operand high = context.FPAdd(context.UnpackHalf2x16High(memValue), context.UnpackHalf2x16High(value));
-
-            return context.PackHalf2x16(low, high);
-        }
-
-        // A zero exponent keeps only the sign
-        private static Operand FlushF32(EmitterContext context, Operand bits)
-        {
-            Operand isDenorm = context.ICompareEqual(context.BitwiseAnd(bits, Const(0x7f800000)), Const(0));
-
-            return context.ConditionalSelect(isDenorm, context.BitwiseAnd(bits, Const(unchecked((int)0x80000000))), bits);
-        }
-
-        // nxnative: a float atomic on shared memory (SharedAtomicFloatCas): in the word offset and the value, returns the old value
-        private static Function GenerateSharedAtomicFloat(int id, Instruction inst)
-        {
-            EmitterContext context = new();
-
-            Operand wordOffset = Argument(0);
-            Operand value = Argument(1);
-
-            Operand result = GenerateSharedAtomicCasLoop(context, wordOffset, id, (memValue) => GenerateAtomicFloatOp(context, inst, memValue, value));
-
-            context.Return(result);
-
-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"Shared{inst}_{id}", true, 2, 0);
+            return oldValue;
         }
     }
 }

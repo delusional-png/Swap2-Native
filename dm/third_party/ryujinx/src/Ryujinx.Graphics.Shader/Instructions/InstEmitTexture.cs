@@ -276,16 +276,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 type |= SamplerType.Shadow;
             }
 
-            // nxnative: the sample index is the register after the depth reference, but its source sits where an explicit LOD would, before the offsets: the
-            // order TexturePass.InsertConstOffsets and the SPIR-V / GLSL code generators read (upstream appended it after the offsets, so a multisample fetch
-            // with AOFFI read offset x as the sample index)
-            if (isMultisample)
-            {
-                sourcesList.Add(Rb());
-
-                type |= SamplerType.Multisample;
-            }
-
             if ((lodMode == Lod.Lz ||
                  lodMode == Lod.Ll ||
                  lodMode == Lod.Lla) && !isMultisample && type != SamplerType.TextureBuffer)
@@ -315,6 +305,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 sourcesList.Add(lodValue);
 
                 flags |= TextureFlags.LodBias;
+            }
+
+            if (isMultisample)
+            {
+                sourcesList.Add(Rb());
+
+                type |= SamplerType.Multisample;
             }
 
             Operand[] sources = sourcesList.ToArray();

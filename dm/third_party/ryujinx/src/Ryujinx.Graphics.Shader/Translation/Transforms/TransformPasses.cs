@@ -7,13 +7,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
     {
         public static void RunPass(TransformContext context)
         {
+            TensorPass.Prepare(context);   // nxnative: on the optimised IR, before any lowering
             RunPass<DrawParametersReplace>(context);
             RunPass<ForcePreciseEnable>(context);
             RunPass<VectorComponentSelect>(context);
             RunPass<TexturePass>(context);
             RunPass<SharedStoreSmallIntCas>(context);
             RunPass<SharedAtomicSignedCas>(context);
-            RunPass<SharedAtomicFloatCas>(context);
             RunPass<ShufflePass>(context);
             RunPass<TensorPass>(context);
             RunPass<VertexToCompute>(context);

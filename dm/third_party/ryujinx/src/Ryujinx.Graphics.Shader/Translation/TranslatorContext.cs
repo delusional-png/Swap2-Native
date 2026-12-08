@@ -161,10 +161,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         internal int GetDepthRegister()
         {
-            // The depth register is always two registers after the last color output.
-            // nxnative: the colour outputs take four registers for each target with any component enabled (EmitterContext.PrepareForReturn's loop), whatever its
-            // mask, so the depth is at 4 x (enabled targets) + 1. The component count (PopCount of OmapTargets) is that only when every enabled target writes all four:
-            // with 0x10f (RT0 RGBA, RT2 R) the depth is R9, and the count read R6 (docs/reference/shaders.md#a-pixel-shader-with-partial-colour-masks-wrote-the-wrong-depth).
+            // The colour outputs take four registers for each render target with any component enabled, a component in its own slot of the four
+            // (EmitterContext.PrepareForReturn's loop), and the depth is two registers after the last of them: 4 x (enabled targets) + 1. Upstream counted
+            // components (PopCount(OmapTargets) + 1), which is that only when every enabled target writes all four: with OmapTargets 0x100 (RT2 R) the depth
+            // is R5 and the count read R2 (docs/reference/shaders.md#a-pixel-shader-with-partial-colour-masks-wrote-the-wrong-depth).
             int targets = 0;
 
             for (int rt = 0; rt < 8; rt++)
@@ -450,6 +450,10 @@ namespace Ryujinx.Graphics.Shader.Translation
         private ResourceManager CreateResourceManager(bool vertexAsCompute)
         {
             ResourceManager resourceManager = new(Definitions.Stage, GpuAccessor, GetResourceReservations());
+
+            resourceManager.UniformBounds = Options.Flags.HasFlag(TranslationFlags.MetalUniformBounds);   // nxnative: before any uniform slot gets its binding
+            resourceManager.BufferImageBias = Options.Flags.HasFlag(TranslationFlags.MetalBufferImageBias);   // nxnative: see ResourceManager.NoteBufferImage
+            resourceManager.StorageBounds = Options.Flags.HasFlag(TranslationFlags.MetalStorageBounds);   // nxnative: before any storage buffer gets its binding
 
             if (IsTransformFeedbackEmulated)
             {

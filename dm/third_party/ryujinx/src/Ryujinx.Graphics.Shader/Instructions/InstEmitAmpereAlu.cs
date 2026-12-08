@@ -72,13 +72,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x09a, InstName.Bfe, ASgxt, uniform: true);
             alu(0x01b, InstName.Bfe, ABmsk);
 
-            x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
-            x(0x925, InstName.Pixld, APixelCovered, N);
             x(0x882, InstName.Mov, AUMov, N, uniform: true);
             x(0x883, InstName.P2r, AUp2ur, N, uniform: true);
             x(0xc82, InstName.Mov, AUMov, N, uniform: true);
             x(0x805, InstName.Cs2r, ACs2r, N);
             x(0x919, InstName.S2r, AS2r, N);
+            x(0x925, InstName.Pixld, APixelCovered, N);
             x(0x9c3, InstName.S2r, AS2r, N, uniform: true);
             x(0x3c2, InstName.Mov, AR2ur, N);
             x(0xab9, InstName.Ldc, AUldc, N, uniform: true);
@@ -92,6 +91,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x203, InstName.P2r, AP2r, N);
             x(0x81c, InstName.Psetp, APlop3, N, writesRd: false);
             x(0x89c, InstName.Psetp, APlop3, N, uniform: true, writesRd: false);
+            x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
             x(0x806, InstName.Vote, AVote, N);
             x(0x886, InstName.Vote, AVote, N);
             x(0x389, InstName.Shfl, AShfl, N);
@@ -242,7 +242,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, half ? context.PackHalf2x16(res, ConstF(0f)) : res);
         }
 
-        // MUFU.SIN / COS take turns and use only their fraction, so a large argument keeps an exact angle.
+        // MUFU.SIN / COS take turns and use only their fraction, so a large argument keeps an exact angle. t * 2pi in float rounds away that fraction (at 2^20 turns a step of 0.4 rad), and
+        // Metal's fast sin / cos return 0 from about 2^20 turns on (both, so a rotation (cos, sin) collapses to the origin): Donkey Kong Bananza's SSAO (a6f04605183d9915) rotates its kernel by
+        // 10 (3 (x mod y) + x y) / 2pi turns, past 2^20 where x y > 659,000, which at its full-size effects is a corner of the screen with no ambient occlusion. t - rint(t) is exact for
+        // every float (|t| < 2^23 has the same exponent or a smaller one; at and past 2^23 every float is an integer and the fraction is 0) and lies in [-0.5, 0.5]: the angle is in [-pi, pi],
+        // where fast sin / cos are accurate, and a small t stays itself (sin of a small angle is not moved to near 2pi). Infinity and NaN give NaN, as the hardware
         private static Operand ATurnsToRadians(EmitterContext context, Operand turns)
         {
             return context.FPMultiply(context.FPSubtract(turns, context.FPRound(turns)), ConstF(2f * MathF.PI));
@@ -288,52 +292,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // F2IP.U8.F32 Rd, Ra, Rb (0x243 in its register form): two floats packed as unsigned bytes, Rd = byte(Ra) << 8 | byte(Rb), where byte(v) is v with NaN as 0,
-        // clamped to [0, 255] and rounded by bits 78..79 as F2I (0 nearest even). Zelda: Ocarina of Time's foliage and agl compute shaders pack colours with it after
-        // FMUL by 255 (aaa785ced92a88ef at 0x4e0, then PRMT 0x5410 merges two results into RGBA8 words). The semantics are those Lichii verified with nvdisasm
-        // (zortos293/Lichii PR 87 / 144, re-implemented here). Only the U8.F32 mode (bits 72..77 = 0b000100) without modifiers, and a zero C register, are seen
-        public static void AF2ip(EmitterContext context)
-        {
-            AmpereOp x = new(context.CurrOp);
-
-            if (x.Bits(72, 78) != 0b000100 || x.Bits(80, 91) != 0)
-            {
-                throw AFail(context, "F2IP mode other than .U8.F32");
-            }
-
-            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, neg: false, abs: false);
-
-            if (!c.IsZeroReg)
-            {
-                throw AFail(context, "F2IP with a merge register");
-            }
-
-            RoundMode2 rm = (RoundMode2)x.Bits(78, 80);
-
-            Operand Byte(ASrc s)
-            {
-                if (s.IsZeroReg)
-                {
-                    return Const(0);
-                }
-
-                Operand v = AGet(context, s);
-                v = context.ConditionalSelect(context.IsNan(v), ConstF(0), v);
-                v = context.FPMinimum(context.FPMaximum(v, ConstF(0)), ConstF(255));
-                v = rm switch
-                {
-                    RoundMode2.Floor => context.FPFloor(v),
-                    RoundMode2.Ceil => context.FPCeiling(v),
-                    RoundMode2.Trunc => context.FPTruncate(v),
-                    _ => context.FPRound(v),
-                };
-
-                return context.FP32ConvertToU32(v);
-            }
-
-            ASet(context, x, context.BitwiseOr(context.ShiftLeft(Byte(a), Const(8)), Byte(b)));
-        }
-
         // I2F: source signed (74) and size (84..86), destination size (75..77), byte / half select of a narrow source (60..62)
         public static void AI2f(EmitterContext context)
         {
@@ -357,12 +315,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ISrcFmt src = (ISrcFmt)((x.Bit(74) ? 4 : 0) | srcSize);
             int rnd = x.Bits(78, 80);
 
-            // A 32-bit integer to a float with .RM / .RP / .RZ (78..79): the compiler's 32-bit division starts with I2F.U32.RP
+            // A 32-bit integer to a float with .RM / .RP / .RZ (78..79): the compiler's 32-bit division starts with I2F.U32.RP, so that its reciprocal estimate stays on
+            // the side its correction step expects. Rounded to nearest, a value above 2^24 came out one ulp off in about half the cases
             if (srcSize == 2 && dstSize == 2 && rnd != 0)
             {
                 bool signed = x.Bit(74);
                 Operand v = AGet(context, AOne(context, x, neg: false, abs: false));
                 Operand f = signed ? context.IConvertS32ToFP32(v) : context.IConvertU32ToFP32(v);
+                // f is an integer value, exact back in 32 bits unless it rounded up to 2^31 (signed) or 2^32, where it is above v anyway
                 Operand limit = ConstF(signed ? 2147483648f : 4294967296f);
                 Operand big = context.BitwiseNot(context.FPCompareLess(f, limit));
                 Operand back = signed ? context.FP32ConvertToS32(f) : context.FP32ConvertToU32(f);
@@ -375,7 +335,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitI2F(context, src, (DstFmt)dstSize, AGet(context, AOne(context, x, neg: false, abs: false)), (ByteSel)(select * (srcSize == 1 ? 2 : 1)), x.Rd, false, false);
         }
 
-        // A result r rounded to nearest, moved to the directed rounding .RM (1), .RP (2) or .RZ (3) asks for
+        // A result r rounded to nearest, moved to the directed rounding .RM (1), .RP (2) or .RZ (3) asks for, from how it compares with the exact value: gt (r is above it),
+        // lt (r is below it), neg (the value is negative; null: never). One step of a float's bits moves it to its neighbour of the same sign: + 1 away from zero, - 1 toward it.
+        // An overflow rounded to infinity steps back to the largest finite value (NAK's hardware test: F2F.F16.F32.RZ of 65536 is 0x7bff)
         private static Operand ADirected(EmitterContext context, int rnd, Operand r, Operand gt, Operand lt, Operand neg)
         {
             Operand pos = neg == null ? null : context.BitwiseNot(neg);
@@ -384,9 +346,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             switch (rnd)
             {
-                case 2: away = neg == null ? lt : And(lt, pos); toward = And(lt, neg); break;
-                case 1: away = And(gt, neg); toward = neg == null ? gt : And(gt, pos); break;
-                default: away = null; toward = neg == null ? gt : context.BitwiseOr(And(gt, pos), And(lt, neg)); break;
+                case 2: away = neg == null ? lt : And(lt, pos); toward = And(lt, neg); break;   // RP: below the value, step up
+                case 1: away = And(gt, neg); toward = neg == null ? gt : And(gt, pos); break;   // RM: above the value, step down
+                default: away = null; toward = neg == null ? gt : context.BitwiseOr(And(gt, pos), And(lt, neg)); break;   // RZ: larger in magnitude, step toward zero
             }
 
             if (away != null)
@@ -457,8 +419,45 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, x.Bit(74) ? context.IConvertS32ToFP32(src) : context.IConvertU32ToFP32(src));
         }
 
+        // F2IP.U8.F32.NTZ Rd, a, b, RZ (sm_86's float to integer convert and pack): a and b each rounded to an integer by F2I's mode (78..79: nearest even, floor, ceiling,
+        // truncation) and saturated to 0..255, NaN to 0, b in byte 0 and a in byte 1, the upper half zero; a = RZ leaves b alone in byte 0. The other fields follow F2I's:
+        // unsigned (72 clear), 8 bits (75..77 clear); 74 is set in every one met, the form NVIDIA prints .NTZ. The Legend of Zelda: Ocarina of Time's colour converters
+        // (99951da6e5cd38f5 +0x530 and nine others) quantize a block of BT.709 Y and CbCr values times 255 to the nearest, then join two results into four bytes with
+        // PRMT 0x5410 and store them: the pixels' bytes come out in x order only with b low. Its foliage mesh shaders (740e2b04db624fb1 +0x370 and seven others) convert one
+        // colour channel times 255 at a time with a = RZ and truncation (.TRUNC, 78..79 = 3), then shift the result by 16 or 24 into an RGBA8 word: b is in byte 0 there too.
+        // Any other encoding (a second form, C not RZ, other bits from 72 on) is refused rather than guessed
+        public static void AF2ip(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Form != 1 || x.Bits(40, 64) != 0 || x.Rc != RegisterConsts.RegisterZeroIndex || (x.Field(72, 96) & ~(3ul << 6)) != 1 << 2)
+            {
+                throw AFail(context, "F2IP other than .U8.F32.NTZ of two registers with RZ");
+            }
+
+            int round = x.Bits(78, 80);
+
+            Operand Byte(int reg)
+            {
+                Operand f = AGpr(reg);
+                Operand r = round switch
+                {
+                    0 => context.FPRound(f),
+                    1 => context.FPFloor(f),
+                    2 => context.FPCeiling(f),
+                    _ => context.FPTruncate(f),
+                };
+                Operand v = context.FPMinimum(context.FPMaximum(r, ConstF(0f)), ConstF(255f));
+
+                return context.ConditionalSelect(context.IsNan(f), Const(0), context.FP32ConvertToU32(v));
+            }
+
+            ASet(context, x, x.Ra == RegisterConsts.RegisterZeroIndex ? Byte(x.Rb) : context.BitwiseOr(context.ShiftLeft(Byte(x.Ra), Const(8)), Byte(x.Rb)));
+        }
+
         // FRND: a float rounded to an integer value (78..80: nearest even, floor, ceiling, truncation).
-        // FRND.F16 (both sizes 1): the half 60..62 selects, as F2F's, and the result in the low 16 bits.
+        // FRND.F16 (both sizes 1): the half 60..62 selects, as F2F's, and the result in the low 16 bits. The rounding is done in 32 bits and packed: an integer value of a half's
+        // range is a half (every half from 2^10 up is an integer, and an integer below 2^11 has 11 significant bits), so the pack is exact (PRAGMATA: 65 shaders)
         public static void AFrnd(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -521,6 +520,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitF2F(context, (DstFmt)srcSize, (DstFmt)dstSize, IntegerRound.Pass, src, x.Rd, s.Abs, s.Neg, false);
 
             // F2F.F16.F32 .RM / .RP / .RZ (78..79): the pack rounds to nearest; the half read back (exact in 32 bits) tells which side of the float it fell.
+            // The read goes through a mask: the optimizer takes an unpack of a pack for the packed float itself (PropagatePack), which would skip the rounding
             int rnd = x.Bits(78, 80);
 
             if (srcSize == 2 && dstSize == 1 && rnd != 0 && x.Rd != RegisterConsts.RegisterZeroIndex)
@@ -781,7 +781,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // LDC Rd, cx[URa][Rb + offset] (0x582): URa (at 24, where LDC has Ra) holds a bindless constant buffer's handle, Rb (at 64) the index; a byte, short, word or word
-        // pair (size 73..76) read through ABindlessConstant. PRAGMATA's pixel shaders read a material's parameters so, from a handle they load with LDG.64
+        // pair (size 73..76) read through ABindlessConstant. PRAGMATA's pixel shaders read a material's parameters so, from a handle they load with LDG.64 (19 of 116 failures
+        // in a sample of its shaders were this instruction)
         public static void ALdcBindless(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -962,10 +963,41 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASetPredPair(context, x, GetPredLogicalOp(context, bop, cmp, p), GetPredLogicalOp(context, bop, context.BitwiseNot(cmp), p), u);
         }
 
+        // The two predicate results of a SETP (FSETP, ISETP and the like): Pd0 (81..84) and Pd1 (84..87), both computed (the callers' arguments) before either is
+        // written. A predicate register is read where an operation uses it, so computing Pd1 after writing Pd0 gave it the new value when Pd0 is the accumulator P
+        // (ISETP.GE.AND P0, P1, R2, R3, P0: Pd1 = !cmp AND the new P0, not the P0 given), as PLOP3 already does. Found by uncraftablexd's offline per-instruction tester
+        // against Mesa NAK's OpISetP::fold (PR #1800): 3 to 69 of 128 cases wrong per such encoding
         private static void ASetPredPair(EmitterContext context, AmpereOp x, Operand r0, Operand r1, bool uniform = false)
         {
             ASetPred(context, x.Bits(81, 84), r0, uniform);
             ASetPred(context, x.Bits(84, 87), r1, uniform);
+        }
+
+        // nxnative: 0x80d, as upstream nxnative has it (seedds/nxnative, "Kirby and the Forgotten Land Switch 2 Edition plays on the Mac", PR #2549): what the compiler puts at the end of a
+        // vertex shader's position (Kirby Air Riders' 6,319 vertex shaders upstream; 9,778 of Kirby and the Forgotten Land's Switch 2 Edition shaders here), its meaning inferred from what
+        // surrounds it. Before it, FSETP sets P0..P5 where x, y or z lies beyond +/- w times the two system registers 30 and 31, which no other instruction reads: a guard band test. Then
+        // this twice: immediate 0xc4321111 with no predicate result, then immediate 0x80000000 whose result is the guard of an EXIT before the shader writes the position and its other
+        // outputs. So a vertex is dropped early when the GPU knows its primitive cannot be seen. How it knows is not known, so the host never drops one: the result is false, the vertex
+        // writes its outputs, and clipping does the rest, as for a shader without this. Any other form stops the shader.
+        public static void AGuardCull(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            uint imm = (uint)x.Imm32;
+            int pd = x.Bits(81, 84), pd2 = x.Bits(84, 87), ps = x.Bits(87, 90), cmp = x.Bits(76, 79);
+            bool plain = pd2 == RegisterConsts.PredicateTrueIndex && ps == RegisterConsts.PredicateTrueIndex;
+
+            // With no predicate result it writes nothing the shader can read: PRAGMATA's shaders have it with immediate 0x80000007 (8 of 116 failures in a sample of them)
+            if (plain && pd == RegisterConsts.PredicateTrueIndex)
+            {
+                return;
+            }
+
+            if (!plain || context.TranslatorContext.Definitions.Stage != ShaderStage.Vertex || !(imm == 0x80000000 && cmp == 6))
+            {
+                throw AFail(context, "a 0x80d not of the guard band cull");
+            }
+
+            ASetPred(context, pd, Const(IrConsts.False), false);
         }
 
         // IADD3 Rd, Pc0, Pc1, a, b, c: a + b + c. A negated source is its two's complement; with .X (74) its bitwise not, and the carry predicates (87..90,
@@ -1058,6 +1090,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return context.ConditionalSelect(APred(context, x, 87, 90, u), Const(1), Const(0));
         }
 
+        // IMAD's sources: only C has a negation (75 where C is the 64-slot register, forms 1, 4, 5, 6; 63 where it is the immediate, constant or uniform register, forms 2, 3, 7).
+        // The other slot's bit is no modifier of B: nvdisasm prints IMAD R4, R8, R9, R10 with bit 63 set in form 1, and IMAD R4, R8, R9, UR4 with bit 75 set in form 7 (Mesa NAK's OpIMad
+        // takes no source modifiers at all). Negating B there made a * -b (found by uncraftablexd's per-instruction tester, PR #1800)
         private static (ASrc A, ASrc B, ASrc C) AImadSrcs(EmitterContext context, AmpereOp x, bool u = false)
         {
             (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, u, abs: false);
@@ -1311,7 +1346,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool negInter = x.Bit(72);
             // B's negation (63) exists where B is a register, uniform register or constant in the 32 slot (forms 1, 5, 6)
             Operand srcB = AGet(context, b);
-            // As the intermediate: with .X the bitwise not, otherwise the two's complement ~B + 1, whose + 1 counts in the carry out
+            // As the intermediate: with .X the bitwise not, otherwise the two's complement ~B + 1, whose + 1 counts in the carry out (B = 0 carries;
+            // Mesa NAK's OpLea / OpLeaX folds, checked on hardware)
             bool negB = x.Form is 1 or 5 or 6 && x.Bit(63);
 
             if (negB)
@@ -1508,7 +1544,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res, u);
         }
 
-        // From upstream Banana Native (eden/v0.3.42), as the next two.
         // BMSK Rd, a, b: a mask of b bits from bit a (Star Fox's 58046f286de779e1: BMSK R5, R4, R5, then R9 << R4, the two ANDed and handed to an atomic, a bit field written into a word).
         // The semantics are PTX's bmsk: .W (75, as SGXT's; only the clamping form has been seen) takes both operands modulo 32; else a >= 32 gives 0 and b >= 32 reaches bit 31
         public static void ABmsk(EmitterContext context)
@@ -1542,8 +1577,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // that use it, Star Fox's quad efficiency views 46040940ce0fd49b and 826168691af2e211, which add it up over the quad through SHFL and FSWZADD: one takes sum - 1 as the index of a
         // 4-entry palette, so a shaded pixel's sum is at least 1; the other draws 0.03125 + 0.15625 sum in red.
         // Form 3 is the index of the sample the fragment runs for (Maxwell's PIXLD.MY_INDEX, numbered 5 there): PRAGMATA's pixel shaders (154) read it first and index the driver's sample
-        // position table with it (LDC c[0][R + 0x620], a byte of x and y nibbles), as GLSLC's Maxwell code does with MY_INDEX (InstEmitMove.Pixld). Any other form stays refused.
-        // The helper invocation flag is IoVariable.ThreadKill here (upstream: HelperInvocation), which the SPIR-V generator maps to BuiltIn HelperInvocation
+        // position table with it (LDC c[0][R + 0x620], a byte of x and y nibbles), as GLSLC's Maxwell code does with MY_INDEX (InstEmitMove.Pixld). Any other form stays refused
         public static void APixelCovered(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -1563,32 +1597,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand helper = context.Load(StorageKind.Input, IoVariable.HelperInvocation);
 
             ASet(context, x, context.ConditionalSelect(helper, Const(0), Const(1)), false);
-        }
-
-        // 0x80d, as upstream nxnative has it (seedds/nxnative PR #2549, carried by Banana Native): what the compiler puts at the end of a vertex shader's position, its meaning inferred
-        // from what surrounds it. Before it, FSETP sets P0..P5 where x, y or z lies beyond +/- w times the two system registers 30 and 31, which no other instruction reads: a guard band
-        // test. Then this twice: immediate 0xc4321111 with no predicate result, then immediate 0x80000000 whose result is the guard of an EXIT before the shader writes the position and
-        // its other outputs. So a vertex is dropped early when the GPU knows its primitive cannot be seen. How it knows is not known, so the host never drops one: the result is false,
-        // the vertex writes its outputs, and clipping does the rest, as for a shader without this. Any other form stops the shader.
-        public static void AGuardCull(EmitterContext context)
-        {
-            AmpereOp x = new(context.CurrOp);
-            uint imm = (uint)x.Imm32;
-            int pd = x.Bits(81, 84), pd2 = x.Bits(84, 87), ps = x.Bits(87, 90), cmp = x.Bits(76, 79);
-            bool plain = pd2 == RegisterConsts.PredicateTrueIndex && ps == RegisterConsts.PredicateTrueIndex;
-
-            // With no predicate result it writes nothing the shader can read (upstream: PRAGMATA's shaders have it with immediate 0x80000007)
-            if (plain && pd == RegisterConsts.PredicateTrueIndex)
-            {
-                return;
-            }
-
-            if (!plain || context.TranslatorContext.Definitions.Stage != ShaderStage.Vertex || !(imm == 0x80000000 && cmp == 6))
-            {
-                throw AFail(context, "a 0x80d not of the guard band cull");
-            }
-
-            ASetPred(context, pd, Const(IrConsts.False), false);
         }
 
         // ---- predicates ----
@@ -1692,7 +1700,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return res;
         }
 
-        // VOTE / VOTEU Rd, Pd, P: Pd = the vote (72..74: all, any, equal) of P (87..90); Rd (a uniform register for VOTEU) the ballot
+        // VOTE Rd, Pd, P / VOTEU URd, UPd, P: Pd (81..84) = the vote (72..74: all, any, equal) of P (87..90), Rd the ballot; VOTEU writes the uniform register and the
+        // uniform predicate. P and the guard are lane predicates in both.
         public static void AVote(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);

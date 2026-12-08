@@ -12,6 +12,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private const int DriverReservedCb = 0;
         private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
 
+        // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
         // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
         private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && gtsContext.HostAddressBanks);
 
@@ -30,23 +31,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 public readonly StorageKind StorageKind;
                 public readonly bool IsMultiTarget;
                 public readonly IReadOnlyList<uint> TargetCbs;
-                // nxnative: a multi-target function whose misses go through the memory pool table (TryGenerateMultiTargetStorageOp, a loaded pointer among the phi's sources)
-                public readonly bool RawFallback;
 
                 public Entry(
                     int functionId,
                     Instruction inst,
                     StorageKind storageKind,
                     bool isMultiTarget,
-                    IReadOnlyList<uint> targetCbs,
-                    bool rawFallback)
+                    IReadOnlyList<uint> targetCbs)
                 {
                     FunctionId = functionId;
                     Inst = inst;
                     StorageKind = storageKind;
                     IsMultiTarget = isMultiTarget;
                     TargetCbs = targetCbs;
-                    RawFallback = rawFallback;
                 }
             }
 
@@ -89,9 +86,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // nxnative: the host binds storage buffers from bindless constant buffer handles and from the push constants (IGpuAccessor.QueryHostStorageHandles)
             public readonly bool HostAddressBanks;
 
-            // nxnative: the raw vector load helpers by word count (TryGenerateRawStorageOp), kept apart from _entries, where a scalar load would find them
-            public readonly Dictionary<int, int> RawVectorFunctions = [];
-
             public GtsContext(HelperFunctionManager hfm, bool ampere, bool hostAddressBanks)
             {
                 _entries = [];
@@ -100,6 +94,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Ampere = ampere;
                 HostAddressBanks = hostAddressBanks;
             }
+
+            // nxnative: the raw vector load helpers by word count (TryGenerateRawStorageOp), kept apart from _entries, where a scalar load would find them
+            public readonly Dictionary<int, int> RawVectorFunctions = [];
 
             public int AddRawVectorFunction(int count, Function function)
             {
@@ -110,23 +107,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return functionId;
             }
 
-            public int AddFunction(Operation baseOp, bool isMultiTarget, IReadOnlyList<uint> targetCbs, Function function, bool rawFallback = false)
+            public int AddFunction(Operation baseOp, bool isMultiTarget, IReadOnlyList<uint> targetCbs, Function function)
             {
                 int functionId = _hfm.AddFunction(function);
 
-                _entries.Add(new Entry(functionId, baseOp.Inst, baseOp.StorageKind, isMultiTarget, targetCbs, rawFallback));
+                _entries.Add(new Entry(functionId, baseOp.Inst, baseOp.StorageKind, isMultiTarget, targetCbs));
 
                 return functionId;
             }
 
-            public bool TryGetFunctionId(Operation baseOp, bool isMultiTarget, List<uint> targetCbs, out int functionId, bool rawFallback = false)
+            public bool TryGetFunctionId(Operation baseOp, bool isMultiTarget, List<uint> targetCbs, out int functionId)
             {
                 foreach (Entry entry in _entries)
                 {
                     if (entry.Inst != baseOp.Inst ||
                         entry.StorageKind != baseOp.StorageKind ||
                         entry.IsMultiTarget != isMultiTarget ||
-                        entry.RawFallback != rawFallback ||
                         entry.TargetCbs.Count != targetCbs.Count)
                     {
                         continue;
@@ -219,6 +215,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public int SbCbOffset { get; }
             public Operand Offset { get; }
             public int ConstOffset { get; }
+            // nxnative: the constant buffer words hold a bindless constant buffer handle, not an address and size (InstEmitAmpere.cs ABindlessConstant; TryUnwrapHandle)
             public bool Handle { get; }
 
             public SearchResult(int sbCbSlot, int sbCbOffset, bool handle = false)
@@ -244,7 +241,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TargetLanguage targetLanguage,
-            bool ampere = false)
+            bool ampere)
         {
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryHostStorageHandles());
 
@@ -271,14 +268,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             // The returned value being null means that the global memory replacement failed,
                             // so we just make loads read 0 and stores do nothing.
-                            // nxnative: a compare-and-swap returns its comparator (source 2 of the global CAS: address low, high, comparator, value), as
-                            // MissedAccessResult does on the helpers' misses (Lichii a6e5217, #140), so the guest's 'while (CAS != cmp)' loop ends
 
                             gpuAccessor.Log($"Failed to reserve storage buffer for global memory operation \"{operation.Inst}\".");
 
                             if (operation.Dest != null)
                             {
-                                operation.TurnIntoCopy(operation.Inst == Instruction.AtomicCompareAndSwap ? operation.GetSource(2) : Const(0));
+                                operation.TurnIntoCopy(Const(0));
                             }
                             else
                             {
@@ -305,7 +300,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, value, needsOffset: false);
                             if (result.Found)
                             {
-                                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset);
+                                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
                                 gtsContext.AddMemoryTargetCb(type, baseOffset, constOffset, targetCb, result);
                             }
                         }
@@ -370,17 +365,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     node.List.AddBefore(node, subOp);
 
                     offset = hostOffset;
-                }
-                else if (offset == null)
-                {
-                    Operand baseAddress = Cbuf(result.SbCbSlot, result.SbCbOffset);
-                    Operand byteOffset = Local();
-
-                    Operation subOp = new(Instruction.Subtract, byteOffset, globalAddress, baseAddress);
-
-                    node.List.AddBefore(node, subOp);
-
-                    offset = byteOffset;
                 }
                 else if (result.ConstOffset != 0)
                 {
@@ -447,13 +431,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
-        // nxnative: the first word of a 64- or 128-bit global load whose address goes through the pool table (Operation.GlobalVectorCount)
+        // nxnative: the first word of a 64- or 128-bit global load whose address goes through the pool table (Operation.GlobalVectorCount) calls the vector helper, which leaves
+        // the other words in the shader's gmem_vec local memory; the loads of those words, which follow in the block, read them from there right after the call. A word whose
+        // load is gone (unused) is not read. The scan stops at any other memory access or call, so nothing writes gmem_vec in between, and at a word of another LDG
+        // (GlobalVectorGroup): with this load's later words unused and the next LDG's word 0 unused too, that LDG's word would otherwise read this one's gmem_vec
         private static LinkedListNode<INode> GenerateRawVectorLoad(ResourceManager resourceManager, LinkedListNode<INode> node, Operation operation, int functionId)
         {
             int count = operation.GlobalVectorCount;
             int vectorMemoryId = resourceManager.GetRawVectorMemory();
 
-            node = GenerateCallStorageOp(node, operation, null, functionId);
+            node = GenerateCallStorageOp(node, operation, null, functionId);   // the first word's load, now a copy of the call's result
 
             LinkedListNode<INode> insertAfter = node;
 
@@ -475,6 +462,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     insertAfter = insertAfter.List.AddAfter(insertAfter, load);
 
+                    // A plain copy in its place: TurnIntoCopy keeps the storage kind, and this pass, which reaches the node later, would take it for a global access again
                     Operand dest = follower.Dest;
                     follower.TurnIntoCopy(word);
                     word.UseOps.Remove(follower);
@@ -522,8 +510,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool CanUseInlineStorageOp(Operation operation, TargetLanguage targetLanguage)
         {
-            // nxnative: a float atomic is a loop, which needs a helper function (the main function is in SSA form here)
-            if (operation.StorageKind != StorageKind.GlobalMemory || operation.Inst.IsAtomicFloat())
+            if (operation.StorageKind != StorageKind.GlobalMemory)
             {
                 return false;
             }
@@ -638,7 +625,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             SearchResult result,
             out int functionId)
         {
-            List<uint> targetCbs = [PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset)];
+            List<uint> targetCbs = [PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle)];
 
             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: false, targetCbs, out functionId))
             {
@@ -726,11 +713,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Queue<PhiNode> phis = new();
             HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
-
-            // nxnative: a phi source that traces to no constant buffer and leads to no other phi: an address the shader computed or loaded from memory (the pointer of
-            // 'p = cond ? c0[12] : *c0[12]'). Ryujinx drops that path: the helper's range checks against the constant buffers' storage buffers fail and it returns 0.
-            // With it, the helper's misses go through the memory pool table (GenerateRawAccess), as an access traced to no storage buffer at all does
-            bool loadedPointer = false;
+            raw = false;
+            bool untraced = false;   // nxnative: a source of the address traced to no storage buffer (below)
 
             Operand globalAddress = operation.GetSource(0);
 
@@ -761,10 +745,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
                 }
-                else
-                {
-                    EnqueueAddPhis(operation.GetSource(0), phis, visited, 8);
-                }
             }
 
             while (phis.TryDequeue(out phi))
@@ -785,34 +765,49 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             targetCbs.Add(targetCb);
                         }
                     }
-                    else if (!EnqueueAddPhis(phiSource, phis, visited, 8) && phiSource.Type == OperandType.LocalVariable && phiSource.AsgOp != null)
+                    else if (phiSource.AsgOp is PhiNode phi2)
                     {
-                        loadedPointer = true;
+                        if (visited.Add(phi2))
+                        {
+                            phis.Enqueue(phi2);
+                        }
+                    }
+                    else
+                    {
+                        untraced = true;
                     }
                 }
             }
 
             targetCbs.Sort();
 
-            bool rawFallback = false;
-            raw = targetCbs.Count == 0;
+            // nxnative: an address that is a storage buffer's on some paths and one the shader loaded from memory on others (PRAGMATA's cluster culling 251426e9d44fd558 reads each
+            // instance's mesh header either at an offset of its push+0x170 buffer or at an address from the table at push+0x110, in other pools) misses every traced buffer on the
+            // second kind of path. Ryujinx reads 0 there, which gave every instance 0 clusters, and nothing drawn by mesh shaders reached the title or the cockpit. Such a miss goes
+            // through the memory pool table instead, as an access traced to no buffer does (TryGenerateRawStorageOp). The tag after the buffers keeps the helper apart from one
+            // whose address is traced on every path. An access the table cannot serve (an atomic on a small integer) keeps the read of 0
+            int rawFallback = -1;
+
+            if (untraced && targetCbs.Count != 0 &&
+                (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, [], out rawFallback) ||
+                 TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out rawFallback)))
+            {
+                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to a storage buffer on some paths only: the others go through the memory pool table.");
+                targetCbs.Add(RawFallbackTag);
+            }
+            else
+            {
+                rawFallback = -1;
+            }
 
             if (targetCbs.Count == 0)
             {
                 gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table.");
             }
-            else if (loadedPointer)
-            {
-                // (the first note keeps 'operation "<inst>" traced to no storage buffer': the Vulkan build and dmsh_build.py mark the pool table read-write from it when a
-                // store or an atomic goes there)
-                rawFallback = CanUseRawStorageOp(operation);
 
-                gpuAccessor.Log(rawFallback
-                    ? $"Global memory operation \"{operation.Inst}\" traced to no storage buffer on one path (a loaded pointer) and to {targetCbs.Count} on the others: an address in none of those goes through the memory pool table."
-                    : $"Global memory operation \"{operation.Inst}\" on a small integer has a loaded pointer among its paths: not implemented, an address in none of its {targetCbs.Count} storage buffers is dropped.");
-            }
+            raw = targetCbs.Count == 0;
 
-            if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId, rawFallback))
+            if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
             {
                 return true;
             }
@@ -840,6 +835,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             foreach (uint targetCb in targetCbs)
             {
+                if (targetCb == RawFallbackTag)
+                {
+                    continue;
+                }
+
                 (int sbCbSlot, int sbCbOffset) = UnpackCbSlotAndOffset(targetCb);
                 bool handle = IsHandleTarget(targetCb);
 
@@ -849,6 +849,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (handle)
                 {
+                    // nxnative: a bindless constant buffer handle (InstEmitAmpere.cs ABindlessConstant): address (handle & (2^45 - 1)) << 4, size (handle >> 45) << 4
                     Operand handleLow = baseAddrLow;
                     baseAddrLow = context.ShiftLeft(handleLow, Const(4));
                     baseAddrHigh = context.BitwiseAnd(context.BitwiseOr(context.ShiftLeft(baseAddrHigh, Const(4)), context.ShiftRightU32(handleLow, Const(28))), Const(0x1ffff));
@@ -917,41 +918,38 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.MarkLabel(lblSkip);
             }
 
-            // nxnative: the pool table and the write log take their storage buffer slots after the targets' (TryGenerateStorageOp above), so they never push a target out.
-            // With no slot left for them the helper is built without the raw path: the loaded path misses as before this fallback existed, and the constant buffer paths
-            // keep working (a failure here used to drop the whole access, every path read 0)
-            int mapBinding = 0;
-            int logBinding = 0;
-
-            if (rawFallback && !TryReserveRawBindings(resourceManager, operation, out mapBinding, out logBinding))
-            {
-                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\": no storage buffer slot left for the memory pool table, the loaded pointer's path is dropped.");
-
-                rawFallback = false;
-
-                if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
-                {
-                    return true;
-                }
-            }
-
-            if (rawFallback)
-            {
-                GenerateRawAccess(context, operation, mapBinding, logBinding);
-            }
-
             bool returnsValue = operation.Dest != null;
 
-            if (returnsValue)
+            if (rawFallback >= 0)
             {
-                context.Return(MissedAccessResult(operation));
+                Operand[] args = new Operand[inArgumentsCount];
+
+                for (int index = 0; index < inArgumentsCount; index++)
+                {
+                    args[index] = Argument(index);
+                }
+
+                Operand rawResult = context.Call(rawFallback, returnsValue, args);
+
+                if (returnsValue)
+                {
+                    context.Return(rawResult);
+                }
+                else
+                {
+                    context.Return();
+                }
+            }
+            else if (returnsValue)
+            {
+                context.Return(Const(0));
             }
             else
             {
                 context.Return();
             }
 
-            string functionName = GetFunctionName(operation, isMultiTarget: true, targetCbs) + (rawFallback ? "Raw" : string.Empty);
+            string functionName = GetFunctionName(operation, isMultiTarget: true, targetCbs);
 
             Function function = new(
                 ControlFlowGraph.Create(context.GetOperations()).Blocks,
@@ -960,33 +958,31 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 inArgumentsCount,
                 0);
 
-            functionId = gtsContext.AddFunction(operation, isMultiTarget: true, targetCbs, function, rawFallback);
+            functionId = gtsContext.AddFunction(operation, isMultiTarget: true, targetCbs, function);
 
             return true;
         }
 
         // nxnative: the memory pool table the host binds for raw global memory (dmsh_abi.h DMSH_GMEM_MAP_*): a storage buffer reserved under this sentinel constant buffer
         // slot, which no constant buffer of the game has (dmsh_build.py turns it into DMSH_KIND_GMEM_MAP). 1 << GmemMapLog2 entries of GmemMapEntryWords words each,
-        // {start lo, start hi, end lo, end hi, delta lo, delta hi, 0, 0}, sorted by start; entry 0 is empty (start 0, end 0) and unused entries start at ~0
+        // {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, 0}, sorted by start; entry 0 is empty (start 0, end 0) and unused entries start at ~0
         public const int GmemMapCbSlot = 0xff;
-        private const int GmemMapLog2 = 12;
+        private const int GmemMapLog2 = 13;
         private const int GmemMapEntryWords = 8;
+        private const int GmemHintShift = 21;
 
-        // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: the set of guest pages (address >> 12) the stores and atomics wrote,
-        // as an open-addressing hash set of 1 << GmemLogLog2 words from word 1 (0 = empty), word 0 set when a page found no free slot in GmemLogProbes tries. The host cannot know where
-        // a store through a loaded pointer lands before the GPU runs it; it learns the pages from the log. A set, not a list: one draw of Donkey Kong Bananza stores 7,325 times into a few dozen pages
+        // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
+        // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
+        // that writes a whole frame costs a load, not an atomic (Ocarina of Time's movie compute ran at 41 ms a frame on a hash set of pages, which also ran out of slots)
         private const int GmemLogCbOffset = 1;
 
         // nxnative: the shared memory spill buffer (StructuredIr/SharedSpillInfo.cs, dmsh_abi.h DMSH_SHARED_SPILL_CB_OFFSET), reserved under the same sentinel slot at offset 2
         public const int SharedSpillCbOffset = 2;
-        private const int GmemLogLog2 = 10;
-        private const int GmemLogProbes = 8;
 
         // nxnative: a global memory access whose address the search traced to no storage buffer, an address the shader loaded from memory (Donkey Kong Bananza: gsys's vertex
         // shader that resets the terrain's indirect draw records reads each record's address from a storage buffer). Ryujinx drops such an access (a load reads 0). Here it
         // goes to the address itself: a branchless binary search finds the host's pool holding it, the address moves by that pool's delta (its Metal GPU address minus its
-        // guest address) and is accessed through a physical storage buffer pointer. An address in no pool is still dropped (a load and an atomic return 0, a
-        // compare-and-swap its comparator: MissedAccessResult)
+        // guest address) and is accessed through a physical storage buffer pointer. An address in no pool is still dropped
         private static bool TryGenerateRawStorageOp(
             GtsContext gtsContext,
             ResourceManager resourceManager,
@@ -997,16 +993,28 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             functionId = 0;
 
-            if (!CanUseRawStorageOp(operation))
+            bool isSmall = IsSmallInt(operation.StorageKind);
+
+            if (isSmall && operation.Inst.IsAtomic())
             {
                 gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" on a small integer traced to no storage buffer: not implemented.");
                 return false;
             }
 
-            if (!TryReserveRawBindings(resourceManager, operation, out int mapBinding, out int logBinding))
+            if (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
             {
                 return false;
             }
+
+            bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
+            int logBinding = 0;
+
+            if (writes && !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemLogCbOffset, write: true, out logBinding))
+            {
+                return false;
+            }
+
+            resourceManager.Properties.UsesPhysicalPointers = true;
 
             int inArgumentsCount = 2;
 
@@ -1021,73 +1029,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             EmitterContext context = new();
 
-            GenerateRawAccess(context, operation, mapBinding, logBinding, resourceManager, vectorCount);
-
-            bool returnsValue = operation.Dest != null;
-
-            if (returnsValue)
-            {
-                for (int k = 0; k < vectorCount - 1; k++)
-                {
-                    context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
-                }
-
-                context.Return(MissedAccessResult(operation));
-            }
-            else
-            {
-                context.Return();
-            }
-
-            Function function = new(
-                ControlFlowGraph.Create(context.GetOperations()).Blocks,
-                GetFunctionName(operation, isMultiTarget: true, []) + (vectorCount > 1 ? $"RawV{vectorCount}" : "Raw"),
-                returnsValue,
-                inArgumentsCount,
-                0);
-
-            functionId = vectorCount > 1
-                ? gtsContext.AddRawVectorFunction(vectorCount, function)
-                : gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
-
-            return true;
-        }
-
-        // nxnative: the raw path takes every access but an atomic on a small integer (a CAS loop on its word is not written)
-        private static bool CanUseRawStorageOp(Operation operation)
-        {
-            return !(IsSmallInt(operation.StorageKind) && operation.Inst.IsAtomic());
-        }
-
-        // nxnative: the raw path's storage buffers: the memory pool table, and the write log when the access writes
-        private static bool TryReserveRawBindings(ResourceManager resourceManager, Operation operation, out int mapBinding, out int logBinding)
-        {
-            logBinding = 0;
-
-            if (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out mapBinding))
-            {
-                return false;
-            }
-
-            bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
-
-            if (writes && !resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, GmemLogCbOffset, write: true, out logBinding))
-            {
-                return false;
-            }
-
-            resourceManager.Properties.UsesPhysicalPointers = true;
-
-            return true;
-        }
-
-        // nxnative: the raw path's body, in a helper whose arguments are the address (low, high) and the operation's values (as the multi-target helpers'): the pool
-        // lookup, the page logged for a write, the access and its return. An address in no pool falls through to the code after it (the caller's miss return)
-        private static void GenerateRawAccess(EmitterContext context, Operation operation, int mapBinding, int logBinding, ResourceManager resourceManager = null, int vectorCount = 1)
-        {
-            bool isSmall = IsSmallInt(operation.StorageKind);
-            bool writes = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
-
             Operand addrLow = Argument(0);
             Operand addrHigh = Argument(1);
 
@@ -1096,6 +1037,45 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
+            Operand AtOrBelow(Operand high, Operand low)   // the address is at or above {low, high}
+            {
+                return context.BitwiseOr(
+                    context.ICompareLessUnsigned(high, addrHigh),
+                    context.BitwiseAnd(context.ICompareEqual(high, addrHigh), context.ICompareLessOrEqualUnsigned(low, addrLow)));
+            }
+
+            Operand Below(Operand high, Operand low)   // the address is below {low, high}
+            {
+                return context.BitwiseOr(
+                    context.ICompareLessUnsigned(addrHigh, high),
+                    context.BitwiseAnd(context.ICompareEqual(addrHigh, high), context.ICompareLessUnsigned(addrLow, low)));
+            }
+
+            Operand selected = Local();
+            Operand lblFound = Label();
+            Operand lblChosen = Label();
+
+            // The entry this helper chose last in this invocation, if it holds the address: a shader reads a structure word after word from one pool, so all but the first access of a run
+            // choose the entry the first one chose (Ocarina of Time's foliage mesh shader 73dc0b90c4082e43, 135 reads, took 10.9 ms of a 683x384 frame). The table's ranges are disjoint
+            // (nvn_mtl.m gmem_map), so the search below would choose the same entry, and the host binds one table for a whole draw or dispatch. The word starts at 0, the empty entry
+            int lastBinding = resourceManager.AddRawLastEntryMemory();
+            Operand last = context.Load(StorageKind.LocalMemory, lastBinding);
+            Operand lastEntry = context.IMultiply(last, Const(GmemMapEntryWords));
+            Operand lastHolds = context.BitwiseAnd(AtOrBelow(MapWord(lastEntry, 1), MapWord(lastEntry, 0)), Below(MapWord(lastEntry, 3), MapWord(lastEntry, 2)));
+            context.Copy(selected, last);
+            context.BranchIfTrue(lblChosen, lastHolds);
+
+            // The hint of the address's 2 MiB chunk names an entry holding the whole chunk (dmsh_abi.h DMSH_GMEM_HINT_SHIFT). An address too high for the tag searches
+            Operand chunk = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemHintShift)), context.ShiftRightU32(addrLow, Const(GmemHintShift)));
+            Operand indexMask = Const((1 << GmemMapLog2) - 1);
+            Operand hint = MapWord(context.IMultiply(context.BitwiseAnd(chunk, indexMask), Const(GmemMapEntryWords)), 6);
+            Operand hintIndex = context.BitwiseAnd(hint, indexMask);
+            Operand hintFits = context.BitwiseAnd(
+                context.BitwiseAnd(context.ICompareNotEqual(hintIndex, Const(0)), context.ICompareEqual(context.ShiftRightU32(hint, Const(GmemMapLog2)), chunk)),
+                context.ICompareLessUnsigned(addrHigh, Const(1 << (GmemHintShift - GmemMapLog2))));
+            context.Copy(selected, hintIndex);
+            context.BranchIfTrue(lblFound, hintFits);
+
             // The last entry whose start is at or below the address (entry 0 starts at 0, so there always is one)
             Operand index = Const(0);
 
@@ -1103,43 +1083,28 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 Operand candidate = context.IAdd(index, Const(step));
                 Operand entry = context.IMultiply(candidate, Const(GmemMapEntryWords));
-                Operand startLow = MapWord(entry, 0);
-                Operand startHigh = MapWord(entry, 1);
-
-                Operand atOrBelow = context.BitwiseOr(
-                    context.ICompareLessUnsigned(startHigh, addrHigh),
-                    context.BitwiseAnd(context.ICompareEqual(startHigh, addrHigh), context.ICompareLessOrEqualUnsigned(startLow, addrLow)));
-
-                index = context.ConditionalSelect(atOrBelow, candidate, index);
+                index = context.ConditionalSelect(AtOrBelow(MapWord(entry, 1), MapWord(entry, 0)), candidate, index);
             }
 
-            Operand found = context.IMultiply(index, Const(GmemMapEntryWords));
-            Operand endLow = MapWord(found, 2);
-            Operand endHigh = MapWord(found, 3);
-
-            Operand inPool = context.BitwiseOr(
-                context.ICompareLessUnsigned(addrHigh, endHigh),
-                context.BitwiseAnd(context.ICompareEqual(addrHigh, endHigh), context.ICompareLessUnsigned(addrLow, endLow)));
-
+            context.Copy(selected, index);
+            context.MarkLabel(lblFound);
+            context.Store(StorageKind.LocalMemory, lastBinding, selected);
+            Operand found = context.IMultiply(selected, Const(GmemMapEntryWords));
             Operand lblSkip = Label();
-            context.BranchIfFalse(lblSkip, inPool);
+            context.BranchIfFalse(lblSkip, Below(MapWord(found, 3), MapWord(found, 2)));   // an address in no pool: the entry below it ends below it
+
+            // The last entry's range held it, or the hint's or the search's entry does
+            context.MarkLabel(lblChosen);
+            found = context.IMultiply(selected, Const(GmemMapEntryWords));
 
             if (writes)
             {
-                // A page in a pool is never 0 (the guest's first page is not mapped), so 0 marks an empty slot
-                Operand page = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(20)), context.ShiftRightU32(addrLow, Const(12)));
-                Operand hash = context.ShiftRightU32(context.IMultiply(page, Const(unchecked((int)0x9e3779b1))), Const(32 - GmemLogLog2));
-
+                Operand word = context.ShiftRightU32(selected, Const(5));
+                Operand bit = context.ShiftLeft(Const(1), context.BitwiseAnd(selected, Const(31)));
                 Operand lblLogged = Label();
 
-                for (int probe = 0; probe < GmemLogProbes; probe++)
-                {
-                    Operand slot = context.IAdd(context.BitwiseAnd(context.IAdd(hash, Const(probe)), Const((1 << GmemLogLog2) - 1)), Const(1));
-                    Operand old = context.AtomicCompareAndSwap(StorageKind.StorageBuffer, logBinding, Const(0), slot, Const(0), page);
-                    context.BranchIfTrue(lblLogged, context.BitwiseOr(context.ICompareEqual(old, Const(0)), context.ICompareEqual(old, page)));
-                }
-
-                context.Store(StorageKind.StorageBuffer, logBinding, Const(0), Const(0), Const(1));
+                context.BranchIfTrue(lblLogged, context.ICompareNotEqual(context.BitwiseAnd(context.Load(StorageKind.StorageBuffer, logBinding, Const(0), word), bit), Const(0)));
+                context.AtomicOr(StorageKind.StorageBuffer, logBinding, Const(0), word, bit);
                 context.MarkLabel(lblLogged);
             }
 
@@ -1153,6 +1118,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (operation.Inst == Instruction.Load && vectorCount > 1)
             {
+                // All the words of a 64- or 128-bit load in one vector load (ReplaceGlobalMemoryWithStorage, GenerateRawVectorLoad): word 0 returned, the others left in gmem_vec.
+                // The first word's entry holds them all: such a load is aligned to its size on the GPU, and every entry starts and ends on a pool's 4 KiB boundary
+                // (nvn_mtl.m gmem_map). Ocarina of Time's foliage mesh shaders read 464 of their 506 raw words as 116 such loads, which Metal's compiler kept as four word
+                // loads each, every one through a pointer of its own: one vector load each (first as an overlay of those shaders) took the frame's GPU time from 17.0 to
+                // 13.9 ms on an M4 Pro (docs/reference/shaders.md, 128-bit raw global loads read one word at a time)
                 resultValue = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hostLow, hostHigh, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()));
             }
             else if (operation.Inst == Instruction.Load)
@@ -1181,7 +1151,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     int bitSize = operation.StorageKind is StorageKind.GlobalMemoryS8 or StorageKind.GlobalMemoryU8 ? 8 : 16;
                     Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
 
-                    GenerateRawCasLoop(context, hostLow, hostHigh, (memValue) => context.BitfieldInsert(memValue, value, bitOffset, Const(bitSize)));
+                    Operand lblLoopHead = Label();
+                    context.MarkLabel(lblLoopHead);
+
+                    Operand oldValue = context.Load(StorageKind.GlobalMemory, hostLow, hostHigh);
+                    Operand newValue = context.BitfieldInsert(oldValue, value, bitOffset, Const(bitSize));
+                    Operand casResult = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, oldValue, newValue);
+
+                    context.BranchIfTrue(lblLoopHead, context.ICompareNotEqual(casResult, oldValue));
                 }
                 else
                 {
@@ -1191,12 +1168,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             else if (operation.Inst == Instruction.AtomicCompareAndSwap)
             {
                 resultValue = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, Argument(2), Argument(3));
-            }
-            else if (operation.Inst.IsAtomicFloat())
-            {
-                Operand value = Argument(2);
-
-                resultValue = GenerateRawCasLoop(context, hostLow, hostHigh, (memValue) => HelperFunctionManager.GenerateAtomicFloatOp(context, operation.Inst, memValue, value));
             }
             else
             {
@@ -1213,25 +1184,40 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             context.MarkLabel(lblSkip);
+
+            bool returnsValue = operation.Dest != null;
+
+            if (returnsValue)
+            {
+                // A miss reads 0 in every word of a vector load, as the word loads it replaces did: gmem_vec has no initial value, and the caller reads its words after the call
+                for (int k = 0; k < vectorCount - 1; k++)
+                {
+                    context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
+                }
+
+                context.Return(Const(0));
+            }
+            else
+            {
+                context.Return();
+            }
+
+            Function function = new(
+                ControlFlowGraph.Create(context.GetOperations()).Blocks,
+                GetFunctionName(operation, isMultiTarget: true, []) + (vectorCount > 1 ? $"RawV{vectorCount}" : "Raw"),
+                returnsValue,
+                inArgumentsCount,
+                0);
+
+            functionId = vectorCount > 1
+                ? gtsContext.AddRawVectorFunction(vectorCount, function)
+                : gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
+
+            return true;
         }
 
-        // nxnative: what an access that reaches no memory returns (an address in no storage buffer of a multi-target function, or in no pool of the raw path's table):
-        // 0 for a load or an atomic, the comparator for a compare-and-swap (Lichii a6e5217, #140). The guest's CAS loops retry while the returned value differs from
-        // the comparator; 0 would keep one with a non-zero comparator spinning forever, a likely device lost on Adreno
-        private static Operand MissedAccessResult(Operation operation)
-        {
-            return operation.Inst == Instruction.AtomicCompareAndSwap ? Argument(2) : Const(0);
-        }
-
-        // nxnative: a compare-and-swap loop on the word at a physical storage buffer address (the raw path), as HelperFunctionManager.GenerateCasLoop
-        private static Operand GenerateRawCasLoop(EmitterContext context, Operand hostLow, Operand hostHigh, Func<Operand, Operand> opCallback)
-        {
-            return HelperFunctionManager.GenerateCasLoop(
-                context,
-                () => context.Load(StorageKind.GlobalMemory, hostLow, hostHigh),
-                (expected, newValue) => context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, expected, newValue),
-                opCallback);
-        }
+        // nxnative: the last entry of a multi-target helper's buffers whose misses go through the memory pool table (TryGenerateMultiTargetStorageOp); no constant buffer has slot 0xffff
+        private const uint RawFallbackTag = uint.MaxValue;
 
         // nxnative: bit 15 marks a target whose words hold a bindless constant buffer handle (SearchResult.Handle); constant buffer slots stay below it
         private const int HandleBit = 0x8000;
@@ -1269,6 +1255,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             foreach (uint targetCb in targetCbs)
             {
+                if (targetCb == RawFallbackTag)
+                {
+                    nameBuilder.Append("_raw");
+                    continue;
+                }
+
                 (int sbCbSlot, int sbCbOffset) = UnpackCbSlotAndOffset(targetCb);
 
                 nameBuilder.Append($"_c{sbCbSlot}o{sbCbOffset}{(IsHandleTarget(targetCb) ? "h" : "")}");
@@ -1360,13 +1352,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     case Instruction.AtomicXor:
                         resultValue = context.AtomicXor(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
                         break;
-                    case Instruction.AtomicAddF32:
-                    case Instruction.AtomicAddF16x2:
-                        resultValue = GenerateAtomicCasLoop(context, wordOffset, binding, (memValue) =>
-                        {
-                            return HelperFunctionManager.GenerateAtomicFloatOp(context, inst, memValue, value);
-                        });
-                        break;
                 }
             }
             else if (inst == Instruction.Store)
@@ -1429,14 +1414,28 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        // nxnative: retries with the value the CAS returned (HelperFunctionManager.GenerateCasLoop, Lichii PR #206)
         private static Operand GenerateAtomicCasLoop(EmitterContext context, Operand wordOffset, int binding, Func<Operand, Operand> opCallback)
         {
-            return HelperFunctionManager.GenerateCasLoop(
-                context,
-                () => context.Load(StorageKind.StorageBuffer, binding, Const(0), wordOffset),
-                (expected, newValue) => context.AtomicCompareAndSwap(StorageKind.StorageBuffer, binding, Const(0), wordOffset, expected, newValue),
-                opCallback);
+            Operand lblLoopHead = Label();
+
+            context.MarkLabel(lblLoopHead);
+
+            Operand oldValue = context.Load(StorageKind.StorageBuffer, binding, Const(0), wordOffset);
+            Operand newValue = opCallback(oldValue);
+
+            Operand casResult = context.AtomicCompareAndSwap(
+                StorageKind.StorageBuffer,
+                binding,
+                Const(0),
+                wordOffset,
+                oldValue,
+                newValue);
+
+            Operand casFail = context.ICompareNotEqual(casResult, oldValue);
+
+            context.BranchIfTrue(lblLoopHead, casFail);
+
+            return oldValue;
         }
 
         private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset)
@@ -1502,41 +1501,46 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             src1 = operation.GetSource(0);
             src2 = operation.GetSource(1);
 
+            // nxnative: a source that is a bindless constant buffer handle's address (handle << 4) stands for the handle's words as a base only. As the offset it stays the
+            // shifted value: EA SPORTS FC 27's vertex shaders add c3[0].y << 4 to a storage buffer's c0 address, and an offset of c3[0].y read the wrong element
             bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), block, out Operand handleCb1);
             bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), block, out Operand handleCb2);
             Operand base1 = handle1 ? handleCb1 : src1;
             Operand base2 = handle2 ? handleCb2 : src2;
 
-            SearchResult directResult;
+            // If we have two possible results, we give preference to the ones from
+            // the driver reserved constant buffer, as those are the ones that
+            // contains the base address.
 
+            // If both are constant buffer, give preference to the second operand,
+            // because constant buffer are always encoded as the second operand,
+            // so the second operand will always be the one from the last instruction.
+            // Unless only the first is from the driver reserved buffer: Ampere code adds uniform registers
+            // (Donkey Kong Bananza's effect compute shaders: c0 storage entry + offset from c1, by UIMAD.WIDE),
+            // and the IR keeps the order of their sources.
+
+            // NVN2's push constants (c[24]) hold addresses too: PRAGMATA's compute shaders add an offset from c1 to a buffer entry the game pushed (push block 1), and the c1
+            // operand, the shader's own constants, was taken for the base (its first word, 8): the buffer had no slot and the shader did not load
             if (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer &&
                 IsAddressCb(gtsContext, base1.GetCbufSlot()) && !IsAddressCb(gtsContext, base2.GetCbufSlot()))
             {
-                directResult = GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+                return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
             }
-            else if (base1.Type != OperandType.ConstantBuffer ||
+
+            if (base1.Type != OperandType.ConstantBuffer ||
                 (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer) ||
                 (base2.Type == OperandType.ConstantBuffer && IsAddressCb(gtsContext, base2.GetCbufSlot())))
             {
-                directResult = GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
-            }
-            else
-            {
-                directResult = GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+                return GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
             }
 
-            if (directResult.Found)
-            {
-                return directResult;
-            }
-
-            // Ampere code often adds a uniform offset to a storage buffer base address in a uniform register
-            // (ULDC.64 UR, c[0][...] -> UIADD3 UR, UR_off, UR) before adding the per-lane register in LDG/STG [Ra + UR],
-            // nesting the constant buffer reference inside a chain of Add operations.
-            return FindBaseAddressCbInAddTree(gtsContext, operation, 8);
+            return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
         }
 
-        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4)
+        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4). When the
+        // handle is a constant buffer's words (c[0]'s uniform entries, a graphics stage's uniform bank mapped there, or a handle the game pushed into c[24]), the access is traced
+        // to them as to an address, with SearchResult.Handle: the host decodes the handle it reads there (nvn_mtl.m NVN_RB_SBUFQ / NVN_RB_SBUFU), and a multi-target helper
+        // compares the decoded address and size. Maxwell (NVN1) code has no bindless constant buffers: there a word << 4 is an offset or plain arithmetic, never a handle
         private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, BasicBlock block, out Operand handleCb)
         {
             handleCb = null;
@@ -1555,77 +1559,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     return true;
                 }
-            }
-
-            return false;
-        }
-
-        private static SearchResult FindBaseAddressCbInAddTree(GtsContext gtsContext, Operation operation, int depth)
-        {
-            if (depth <= 0 || operation == null)
-            {
-                return SearchResult.NotFound;
-            }
-
-            if (operation.Inst != Instruction.Add)
-            {
-                return FindBaseAddressCbFromMemory(gtsContext, operation, 0, needsOffset: false);
-            }
-
-            SearchResult r1 = FindBaseAddressCbInAddOperand(gtsContext, operation.GetSource(0), depth - 1);
-            SearchResult r2 = FindBaseAddressCbInAddOperand(gtsContext, operation.GetSource(1), depth - 1);
-
-            if (r1.Found && r2.Found)
-            {
-                if (r1.SbCbSlot == DriverReservedCb && r2.SbCbSlot == DriverReservedCb && r1.SbCbOffset != r2.SbCbOffset)
-                {
-                    return SearchResult.NotFound;
-                }
-
-                return r1.SbCbSlot == DriverReservedCb && r2.SbCbSlot != DriverReservedCb ? r1 : r2;
-            }
-
-            return r1.Found ? r1 : r2;
-        }
-
-        private static SearchResult FindBaseAddressCbInAddOperand(GtsContext gtsContext, Operand src, int depth)
-        {
-            if (src.Type == OperandType.ConstantBuffer)
-            {
-                return GetBaseAddressCbWithOffset(src, null, 0);
-            }
-
-            if (src.AsgOp is Operation childOp)
-            {
-                return FindBaseAddressCbInAddTree(gtsContext, childOp, depth);
-            }
-
-            return SearchResult.NotFound;
-        }
-
-        // nxnative: → whether the operand leads to a phi (one queued now or one already visited), which TryGenerateMultiTargetStorageOp takes as a path still being followed
-        private static bool EnqueueAddPhis(Operand operand, Queue<PhiNode> phis, HashSet<PhiNode> visited, int depth)
-        {
-            if (depth <= 0 || operand == null)
-            {
-                return false;
-            }
-
-            if (operand.AsgOp is PhiNode phi)
-            {
-                if (visited.Add(phi))
-                {
-                    phis.Enqueue(phi);
-                }
-
-                return true;
-            }
-            else if (operand.AsgOp is Operation op && op.Inst == Instruction.Add)
-            {
-                bool left = EnqueueAddPhis(op.GetSource(0), phis, visited, depth - 1);
-                bool right = EnqueueAddPhis(op.GetSource(1), phis, visited, depth - 1);
-
-                return left || right;
             }
 
             return false;

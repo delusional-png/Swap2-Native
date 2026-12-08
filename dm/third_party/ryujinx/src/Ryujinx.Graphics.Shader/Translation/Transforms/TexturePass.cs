@@ -296,18 +296,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             bool needsOffsetsEmulation = hasOffsets && !gpuAccessor.QueryHostSupportsTextureGatherOffsets();
 
-            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
-
-            // nxnative: SPIR-V for Vulkan (VUID-StandaloneSpirv-Offset-04663) takes a non-constant offset only on a gather (ImageGatherExtended): on a host that
-            // says so (QueryHostNonConstantOffsetGatherOnly: the Android Vulkan build's job key), a fetch or a sample whose AOFFI offset comes from a register is
-            // lowered here; other hosts (Apple: SPIRV-Cross passes the run-time Offset to MSL) keep it. Constant offsets stay ConstOffset (areAllOffsetsConstant
-            // below). A fetch is exact (the offset is added in texel space, before the bounds check, as on the hardware); a sample takes offset / size of the level
-            // its LOD selects (InsertTextureLod), which is open where the sampler moves or blends levels (docs/reference/shaders.md, register texel offsets)
-            bool supportsRuntimeOffset = hasOffsets
-                ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
-                : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
-            bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset) ||
-                (hasOffset && !isGather && gpuAccessor.QueryHostNonConstantOffsetGatherOnly());
+            bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !gpuAccessor.QueryHostSupportsNonConstantTextureOffset());
 
             bool isBindless = (texOp.Flags & TextureFlags.Bindless) != 0;
 
@@ -316,6 +305,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return node;
             }
 
+            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
             bool hasDerivatives = (texOp.Flags & TextureFlags.Derivatives) != 0;
             bool intCoords = (texOp.Flags & TextureFlags.IntCoords) != 0;
             bool hasLodBias = (texOp.Flags & TextureFlags.LodBias) != 0;
@@ -347,12 +337,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             Operand[] offsets = new Operand[offsetsCount];
             Operand[] sources = new Operand[texOp.SourcesCount - offsetsCount];
 
-            // nxnative: the sources before the coordinates: the handle or the texture's array index, then, for a separate sampler that is an array too, its index
-            // (BindlessElimination's pool arrays: texture ID, then sampler ID; the SPIR-V generator reads them in that order, GenerateSampledImageLoad). Counting only
-            // the first left the sample built below one source short, a null (Fire Emblem Fortune's Weave: 79 pixel shaders whose register offsets are lowered here)
-            int leadCount = (isBindless || isIndexed ? 1 : 0) + (texOp.SamplerBinding >= 0 && resourceManager.IsArrayOfTexturesOrImages(texOp.SamplerBinding, isImage: false) ? 1 : 0);
+            int copyCount = 0;
 
-            int copyCount = leadCount;
+            if (isBindless || isIndexed)
+            {
+                copyCount++;
+            }
 
             Operand[] lodSources = new Operand[copyCount + coordsCount];
 
@@ -395,9 +385,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 sources[dstIndex++] = texOp.GetSource(srcIndex++);
             }
 
-            // nxnative: the explicit LOD (the last source copied) names the level whose size the offset of a sample is divided by
-            Operand explicitLod = hasLodLevel && !isMultisample && !intCoords ? sources[copyCount - 1] : null;
-
             bool areAllOffsetsConstant = true;
 
             for (int index = 0; index < offsetsCount; index++)
@@ -429,7 +416,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 sources[dstIndex++] = texOp.GetSource(srcIndex++);
             }
 
-            int coordsIndex = leadCount;
+            int coordsIndex = isBindless || isIndexed ? 1 : 0;
 
             int componentIndex = texOp.Index;
 
@@ -440,24 +427,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 dests[i] = texOp.GetDest(i);
             }
 
-            Operand[] bindlessHandle = sources[..leadCount];
+            Operand bindlessHandle = isBindless || isIndexed ? sources[0] : null;
 
             LinkedListNode<INode> oldNode = node;
 
-            if (isGather && hasOffsets)
+            if (isGather && !isShadow && hasOffsets)
             {
-                // The SPIR-V generator replaces NaN coordinates with zero before applying native offsets.
-                // Do the same before moving the offset into the coordinate.
-                for (int index = 0; index < coordsCount; index++)
-                {
-                    Operand source = sources[coordsIndex + index];
-                    Operand isNan = Local();
-                    Operand safeCoord = Local();
-                    node.List.AddBefore(node, new Operation(Instruction.IsNan, isNan, source));
-                    node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, safeCoord, isNan, ConstF(0), source));
-                    sources[coordsIndex + index] = safeCoord;
-                }
-
                 Operand[] newSources = new Operand[sources.Length];
 
                 sources.CopyTo(newSources, 0);
@@ -494,10 +469,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                         newSources[coordsIndex + index] = coordPlusOffset;
                     }
 
-                    TextureOperation newTexOp = Derived(
-                        texOp,
+                    TextureOperation newTexOp = new(
                         Instruction.TextureSample,
+                        texOp.Type,
+                        texOp.Format,
                         texOp.Flags & ~(TextureFlags.Offset | TextureFlags.Offsets),
+                        texOp.Set,
+                        texOp.Binding,
                         1 << 3, // W component: i=0, j=0
                         [dests[destIndex++]],
                         newSources);
@@ -524,7 +502,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 {
                     Operand[] texSizes = isGather
                         ? InsertTextureBaseSize(node, texOp, bindlessHandle, coordsCount)
-                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage, explicitLod);
+                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage);
 
                     for (int index = 0; index < coordsCount; index++)
                     {
@@ -548,10 +526,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     }
                 }
 
-                TextureOperation newTexOp = Derived(
-                    texOp,
+                TextureOperation newTexOp = new(
                     Instruction.TextureSample,
+                    texOp.Type,
+                    texOp.Format,
                     texOp.Flags & ~(TextureFlags.Offset | TextureFlags.Offsets),
+                    texOp.Set,
+                    texOp.Binding,
                     componentIndex,
                     dests,
                     sources);
@@ -569,27 +550,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             return node;
         }
 
-        // nxnative: an operation on texOp's texture that keeps its separate sampler: the constructor leaves SamplerBinding unset, which made a separate texture
-        // (BindlessElimination's pool arrays) read as a combined one, its sampler index source left over. A texture with no separate sampler is built as before
-        private static TextureOperation Derived(TextureOperation texOp, Instruction inst, TextureFlags flags, int index, Operand[] dests, Operand[] sources)
-        {
-            TextureOperation op = new(inst, texOp.Type, texOp.Format, flags, texOp.Set, texOp.Binding, index, dests, sources);
-
-            if (texOp.SamplerBinding >= 0)
-            {
-                op.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
-            }
-
-            return op;
-        }
-
-        // The sources before the coordinates (bindlessHandle: the handle or the array indexes, none for a bound texture), then rest
-        private static Operand[] Lead(Operand[] bindlessHandle, params Operand[] rest) => [.. bindlessHandle, .. rest];
-
         private static Operand[] InsertTextureBaseSize(
             LinkedListNode<INode> node,
             TextureOperation texOp,
-            Operand[] bindlessHandle,
+            Operand bindlessHandle,
             int coordsCount)
         {
             Operand[] texSizes = new Operand[coordsCount];
@@ -598,13 +562,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 texSizes[index] = Local();
 
-                node.List.AddBefore(node, Derived(
-                    texOp,
+                Operand[] texSizeSources;
+
+                if (bindlessHandle != null)
+                {
+                    texSizeSources = [bindlessHandle, Const(0)];
+                }
+                else
+                {
+                    texSizeSources = [Const(0)];
+                }
+
+                node.List.AddBefore(node, new TextureOperation(
                     Instruction.TextureQuerySize,
+                    texOp.Type,
+                    texOp.Format,
                     texOp.Flags,
+                    texOp.Set,
+                    texOp.Binding,
                     index,
                     [texSizes[index]],
-                    Lead(bindlessHandle, Const(0))));
+                    texSizeSources));
             }
 
             return texSizes;
@@ -614,54 +592,25 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             LinkedListNode<INode> node,
             TextureOperation texOp,
             Operand[] lodSources,
-            Operand[] bindlessHandle,
+            Operand bindlessHandle,
             int coordsCount,
-            ShaderStage stage,
-            Operand explicitLod)
+            ShaderStage stage)
         {
             Operand[] texSizes = new Operand[coordsCount];
 
             Operand lod;
-            Operand level = null;
 
-            if (explicitLod != null)
-            {
-                // nxnative: the level an explicit LOD selects with a nearest mipmap mode (Vulkan "Texel Selection": ceil(λ + 0.5) − 1, then clamped to the
-                // view's levels; λ ≤ 0 gives level 0). Upstream took level 0 outside the fragment stage and the queried implicit LOD in it, neither the level
-                // sampled. Not known here, and open: the sampler's LOD bias and min/max LOD, and a linear mipmap mode blending two levels
-                Operand levels = Local();
-
-                node.List.AddBefore(node, Derived(
-                    texOp,
-                    Instruction.TextureQuerySize,
-                    texOp.Flags,
-                    3,
-                    [levels],
-                    Lead(bindlessHandle, Const(0))));
-
-                Operand lastLevel = Local();
-                Operand lodHalf = Local();
-                Operand lodCeil = Local();
-                Operand nearest = Local();
-                Operand atLeast0 = Local();
-                level = Local();
-
-                node.List.AddBefore(node, new Operation(Instruction.Subtract, lastLevel, levels, Const(1)));
-                node.List.AddBefore(node, new Operation(Instruction.FP32 | Instruction.Add, lodHalf, explicitLod, ConstF(0.5f)));
-                node.List.AddBefore(node, new Operation(Instruction.FP32 | Instruction.Ceiling, lodCeil, lodHalf));
-                node.List.AddBefore(node, new Operation(Instruction.Subtract, nearest, GenerateF2i(node, lodCeil), Const(1)));
-                node.List.AddBefore(node, new Operation(Instruction.Maximum, atLeast0, nearest, Const(0)));
-                node.List.AddBefore(node, new Operation(Instruction.Minimum, level, atLeast0, lastLevel));
-                lod = null;
-            }
-            else if (stage == ShaderStage.Fragment)
+            if (stage == ShaderStage.Fragment)
             {
                 lod = Local();
 
-                node.List.AddBefore(node, Derived(
-                    texOp,
+                node.List.AddBefore(node, new TextureOperation(
                     Instruction.Lod,
+                    texOp.Type,
+                    texOp.Format,
                     texOp.Flags,
+                    texOp.Set,
+                    texOp.Binding,
                     0,
                     [lod],
                     lodSources));
@@ -675,15 +624,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 texSizes[index] = Local();
 
-                Operand sizeLevel = level ?? GenerateF2i(node, lod);
+                Operand[] texSizeSources;
 
-                node.List.AddBefore(node, Derived(
-                    texOp,
+                if (bindlessHandle != null)
+                {
+                    texSizeSources = [bindlessHandle, GenerateF2i(node, lod)];
+                }
+                else
+                {
+                    texSizeSources = [GenerateF2i(node, lod)];
+                }
+
+                node.List.AddBefore(node, new TextureOperation(
                     Instruction.TextureQuerySize,
+                    texOp.Type,
+                    texOp.Format,
                     texOp.Flags,
+                    texOp.Set,
+                    texOp.Binding,
                     index,
                     [texSizes[index]],
-                    Lead(bindlessHandle, sizeLevel)));
+                    texSizeSources));
             }
 
             return texSizes;

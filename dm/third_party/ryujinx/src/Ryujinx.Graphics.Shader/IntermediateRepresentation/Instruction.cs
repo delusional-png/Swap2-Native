@@ -128,10 +128,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // nxnative: Ampere HMMA.16816 with an f16 accumulator, lowered to a call by TensorPass, and a barrier for the lanes of one subgroup
         MatrixMultiplyAdd,
         SubgroupBarrier,
-        // nxnative: RED / ATOM .ADD.F32.FTZ.RN and .ADD.F16x2.FTZ.RN on 32-bit words (the old value's bits). No codegen emits them: GlobalToStorage (global memory) and
-        // SharedAtomicFloatCas (shared memory) lower them to compare-and-swap loops, so the library needs no SPV_EXT_shader_atomic_float(16_add) on the device
-        AtomicAddF32,
-        AtomicAddF16x2,
+        // nxnative: Ampere LDSM in a compute shader (InstEmitAmpereTensor.ALdsm), lowered to its per-lane emulation by TensorPass once the HMMAs it feeds are known
+        MatrixLoad,
 
         Count,
 
@@ -157,18 +155,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
                 case Instruction.AtomicOr:
                 case Instruction.AtomicSwap:
                 case Instruction.AtomicXor:
-                case Instruction.AtomicAddF32:
-                case Instruction.AtomicAddF16x2:
                     return true;
             }
 
             return false;
-        }
-
-        // nxnative: the atomics that every target emulates with a compare-and-swap loop
-        public static bool IsAtomicFloat(this Instruction inst)
-        {
-            return (inst & Instruction.Mask) is Instruction.AtomicAddF32 or Instruction.AtomicAddF16x2;
         }
 
         public static bool IsComparison(this Instruction inst)

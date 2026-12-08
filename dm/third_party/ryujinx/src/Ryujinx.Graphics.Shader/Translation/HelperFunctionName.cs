@@ -18,8 +18,5 @@ namespace Ryujinx.Graphics.Shader.Translation
         ShuffleXor,
         TexelFetchScale,
         TextureSizeUnscale,
-        // nxnative: the shared memory float atomics (Instruction.AtomicAddF32), as compare-and-swap loops
-        SharedAtomicAddF32,
-        SharedAtomicAddF16x2,
     }
 }

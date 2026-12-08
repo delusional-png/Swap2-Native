@@ -40,7 +40,7 @@ namespace Ryujinx.Graphics.Shader
 
         /// <summary>
         /// nxnative: whether the host binds a storage buffer from an address it reads in a bank other than c[0]'s storage entries, decoding a bindless constant
-        /// buffer handle where the shader takes the address as handle &lt;&lt; 4 and reading the push constants (c[24]) (Metal: nvn_mtl.m NVN_RB_SBUFU / NVN_RB_SBUFQ). When it
+        /// buffer handle where the shader takes the address as handle << 4 and reading the push constants (c[24]) (Metal: nvn_mtl.m NVN_RB_SBUFU / NVN_RB_SBUFQ). When it
         /// does not (Android: its storage kinds are c[0]'s slots and addresses in a game uniform buffer), such accesses go through the memory pool table instead (GlobalToStorage).
         /// </summary>
         bool QueryHostStorageHandles()
@@ -69,7 +69,7 @@ namespace Ryujinx.Graphics.Shader
 
         /// <summary>
         /// nxnative (after azmasm/switch2mac, MIT): the layout of a Switch 2 task / mesh program (TranslationFlags.TaskShader / MeshShader): max vertices, max primitives,
-        /// task memory (payload) bytes, then the per-vertex planes (0-3 position x y z w, 4 + 4 g + c generic g component c, 132 the point size), optionally -1 and the per-primitive values,
+        /// task memory (payload) bytes, then the per-vertex planes (0-3 position x y z w, 4 + 4 g + c generic g component c), optionally -1 and the per-primitive values,
         /// optionally -2 and generic locations to declare unwritten (StructuredIr/MeshShaderInfo.cs).
         /// </summary>
         int[] QueryMeshShaderLayout()
@@ -78,8 +78,8 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
-        /// nxnative: the vertices per output primitive of a Switch 2 mesh program (its control section's +0x5f, shader_split.py mesh_facts "mesh_topology"):
-        /// 1 points, 3 triangles (StructuredIr/MeshShaderInfo.cs).
+        /// nxnative: the vertices per output primitive of a Switch 2 mesh program (its control section's +0x5f; shader_split.py mesh_facts "mesh_topology"):
+        /// 3 triangles, 1 points (StructuredIr/MeshShaderInfo.cs).
         /// </summary>
         int QueryMeshShaderTopology()
         {
@@ -384,24 +384,6 @@ namespace Ryujinx.Graphics.Shader
         bool QueryHostSupportsNonConstantTextureOffset()
         {
             return true;
-        }
-
-        /// <summary>
-        /// nxnative: queries whether the host takes a non-constant texel offset only on a gather (SPIR-V for Vulkan, VUID-StandaloneSpirv-Offset-04663:
-        /// ImageGatherExtended), so a fetch or a sample whose offset is not a constant is lowered (TexturePass.InsertConstOffsets).
-        /// </summary>
-        /// <returns>True if only gathers take a non-constant offset, false if every texture operation does (the default)</returns>
-        bool QueryHostNonConstantOffsetGatherOnly()
-        {
-            return false;
-        }
-
-        /// <summary>
-        /// Queries host support for the full range of runtime per-texel gather offsets.
-        /// </summary>
-        bool QueryHostSupportsNonConstantTextureGatherOffsets()
-        {
-            return QueryHostSupportsNonConstantTextureOffset();
         }
 
         /// <summary>

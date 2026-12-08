@@ -36,17 +36,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // The stage memories by the mode word (instruction bits 64..95), as nx2_lower numbers its windows:
         //   1 0x923 / 0x7800  the invocation's header word, address 0 (task and mesh): the workgroup's index
         //   2 0x923 / 0x3800  mesh: the task memory its task wrote (word 0 the mesh workgroup's index, records from 0x10)
-        //   3 0x923 / 0x927 / 0xb800  task: its own task memory, read and written (+4 = the mesh workgroups to launch); Zelda's task 5d3a096025e375a1 stores
-        //                             a word there and loads it back
+        //   3 0x927 / 0xb800  task: the task memory (+4 = the mesh workgroups to launch)
         //   4 0x927 / 0xf800  mesh: the per-vertex planes (one 0x80-byte plane per output component, 32 vertices a chunk), then the per-primitive values
-        //   5 0x927 / 0x8000  mesh: the primitive index bytes (4 + n t ..., n the topology's vertices per primitive), 8-bit stores
+        //   5 0x927 / 0x8000  mesh: the primitive index bytes (4 + n t ..., n the vertices per primitive: MeshShaderInfo.PrimitiveVertices), 8-bit stores
         //   6 0x927 / 0x8800  mesh: the counts header (byte 3 = the primitive count), 8-bit stores
         private enum AStageWindow
         {
             None,
             Header,
             TaskMemoryRead,
-            TaskMemory,
+            TaskMemoryReadBack,
+            TaskMemoryWrite,
             VertexPlanes,
             PrimitiveIndices,
             PrimitiveHeader,
@@ -60,9 +60,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // 0x923 Rd, [Ra + imm24] / 0x927 [Ra + imm24], Rb: Rd 16..23 (loads; stores have 0 there), Ra 24..31, Rb 32..39 (stores; loads have 0 there), the byte offset
-        // imm24 at 40..63 (below 0x100000), the memory by the mode word at 64..95, whichever the direction; bits 96..104 are 0. Every other form is refused, as
-        // is a direction the memory does not take here: the header and the task memory a mesh program reads are loaded only, the mesh outputs stored only
-        // (MeshPlaneStore writes them to the stage's outputs, which keep nothing to read back)
+        // imm24 at 40..63 (below 0x100000), the memory by the mode word at 64..95; bits 96..104 are 0. Every other form is refused
         public static void AStageMemory(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -84,30 +82,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int mode = x.Bits(64, 96);
             int offset = x.Bits(40, 64);
 
-            AStageWindow window = mode switch
-            {
-                0x7800 => AStageWindow.Header,
-                0x3800 => AStageWindow.TaskMemoryRead,
-                0xb800 => AStageWindow.TaskMemory,
-                0xf800 => AStageWindow.VertexPlanes,
-                0x8000 => AStageWindow.PrimitiveIndices,
-                0x8800 => AStageWindow.PrimitiveHeader,
-                _ => AStageWindow.None,
-            };
+            AStageWindow window = load
+                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 => AStageWindow.TaskMemoryRead, 0xb800 => AStageWindow.TaskMemoryReadBack, _ => AStageWindow.None }
+                : mode switch { 0xb800 => AStageWindow.TaskMemoryWrite, 0xf800 => AStageWindow.VertexPlanes, 0x8000 => AStageWindow.PrimitiveIndices, 0x8800 => AStageWindow.PrimitiveHeader, _ => AStageWindow.None };
 
             if (window == AStageWindow.None)
             {
                 throw AFail(context, $"stage memory mode 0x{mode:x}");
-            }
-
-            if (!load && window is AStageWindow.Header or AStageWindow.TaskMemoryRead)
-            {
-                throw AFail(context, $"stage memory store to load-only mode 0x{mode:x}");
-            }
-
-            if (load && window is AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader)
-            {
-                throw AFail(context, $"stage memory load from mesh output mode 0x{mode:x}");
             }
 
             if (offset >= 0x100000 || x.Bits(96, 105) != 0 || (load ? x.Rb != 0 : x.Rd != 0))
@@ -115,7 +96,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, "stage memory form");
             }
 
-            bool taskWindow = window is AStageWindow.TaskMemory;
+            bool taskWindow = window is AStageWindow.TaskMemoryWrite or AStageWindow.TaskMemoryReadBack;
             bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
 
             if ((taskWindow && !mesh.IsTask) || (meshWindow && !mesh.IsMesh))
@@ -164,13 +145,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                     return;
 
-                case AStageWindow.TaskMemory when load:
-                    // The task reads back its own payload (TaskPayloadWorkgroupEXT is read-write in a TaskEXT entry): the word as last stored, at the same word
-                    // address as the store below. MeshShaderInfo.Declare declares the payload of every task program
+                case AStageWindow.TaskMemoryReadBack:
+                    // Mode 0xb8 on a load (ISBERD in task shaders: Ocarina of Time's 5d3a096025e375a1): reads back a word the task shader wrote to its own payload
                     if (x.Rd != RegisterConsts.RegisterZeroIndex)
                     {
                         Operand word = context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2));
-                        ASet(context, x, context.Load(StorageKind.SharedMemory, mesh.PayloadMemoryId, word));
+                        Operand loaded = context.Load(StorageKind.SharedMemory, mesh.PayloadMemoryId, word);
+                        ASet(context, x, loaded);
                     }
 
                     return;
@@ -180,7 +161,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             switch (window)
             {
-                case AStageWindow.TaskMemory:
+                case AStageWindow.TaskMemoryWrite:
                     context.Store(StorageKind.SharedMemory, mesh.PayloadMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
                     break;
 

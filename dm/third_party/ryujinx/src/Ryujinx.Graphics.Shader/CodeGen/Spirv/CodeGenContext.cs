@@ -91,10 +91,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public bool MayHaveReturned { get; set; }
         public bool WasNonUniformAccessDeclared { get; set; }
 
-        // nxnative: the non-uniform indexing capabilities already declared (Instructions.MarkNonUniform): Module.AddCapability appends to a list, and an OpCapability for every
-        // indexed access repeated the same declaration once per access
-        public HashSet<Spv.Specification.Capability> NonUniformCapabilities { get; } = [];
-
         // nxnative (after azmasm/switch2mac, MIT): a Switch 2 mesh program's per-vertex / per-primitive plane stores (MeshShaderInfo) go through this function (word, value)
         // straight into the mesh outputs; its body is written by SpirvGenerator.GenerateMeshEntry
         private Instruction _meshPlaneStore;

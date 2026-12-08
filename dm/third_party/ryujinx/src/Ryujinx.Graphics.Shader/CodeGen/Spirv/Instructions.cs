@@ -607,22 +607,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return OperationResult.Invalid;
         }
 
-        // nxnative: each array kind indexed non-uniformly declares its own capability (indexing), not all of them on the first one: a module that declares one asks the
-        // device for the matching Vulkan feature (shaderSampledImageArrayNonUniformIndexing and the others, VUID-VkShaderModuleCreateInfo-pCode-08740), so a module
-        // without storage image arrays must not need shaderStorageImageArrayNonUniformIndexing
-        private static void MarkNonUniform(CodeGenContext context, SpvInstruction inst, Capability indexing)
+        private static void MarkNonUniform(CodeGenContext context, SpvInstruction inst, bool always = false)
         {
-            if (context.HostCapabilities.SupportsShaderNonUniformIndexing)
+            if (always || context.HostCapabilities.SupportsShaderNonUniformIndexing)
             {
                 if (!context.WasNonUniformAccessDeclared)
                 {
                     context.AddExtension("SPV_EXT_descriptor_indexing");
                     context.AddCapability(Capability.ShaderNonUniform);
-                }
-
-                if (context.NonUniformCapabilities.Add(indexing))
-                {
-                    context.AddCapability(indexing);
+                    context.AddCapability(Capability.SampledImageArrayNonUniformIndexing);
+                    context.AddCapability(Capability.StorageImageArrayNonUniformIndexing);
                 }
 
                 context.Decorate(inst, Decoration.NonUniform);
@@ -630,31 +624,66 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
         }
 
-        // nxnative: the image an OpImage takes out of a sampled image of an indexed array (texelFetch, the size, levels and samples queries). The fetch or query's image operand
-        // is that OpImage result, and Vulkan wants the operand that names the resource decorated NonUniform when its index varies across the invocations: decorating the
-        // access chain, load and sampled image left it undefined (glslang decorates the OpImage too)
-        private static void MarkImageOfIndexed(CodeGenContext context, AstTextureOperation texOp, SamplerDeclaration declaration, SpvInstruction image)
+        // nxnative: buffer texture offsets (TranslationFlags.MetalBufferImageBias). Metal makes a buffer texture only at an offset of its buffer aligned as the device
+        // asks (minimumTextureBufferAlignmentForPixelFormat: 16 bytes on an M4 Pro), and the GPU addresses a view made below it from the boundary below its offset, so
+        // every access of an image at a pool offset 8 mod 16 landed two R32 elements early (Assassin's Creed II's occlusion culling marked object k - 2 visible, GitHub
+        // PR #1399). The host makes each such buffer texture's view from that boundary, wider by the elements in between (nvn_mtl.m tex_mtl), and puts their count in the
+        // offset table (Constants.NxBufferImageBiasBank); every coordinate of a buffer image or of a buffer texture read through a texture slot moves by it, and a size
+        // query gives the view's width less it. A coordinate before the texture, -bias to -1, would move into the bytes in between: it keeps its value, past the view's
+        // end as before, so a bounds check of the view's size (the atomics') and Metal's own drop it. An array of buffer textures has an entry per element, and an access
+        // reads the entry of the element it indexes (its first source, as GenerateSampledImageLoad reads it). One without a table entry (an array of images, or past the
+        // table) is accessed unchanged
+        private static SpvInstruction BufferBias(CodeGenContext context, AstTextureOperation texOp)
         {
-            if (declaration.IsIndexed)
+            bool isImage = texOp.Inst.IsImage();
+
+            if (!(isImage ? context.Properties.BufferImageBiases : context.Properties.BufferTextureBiases).TryGetValue(texOp.GetTextureSetAndBinding(), out int index))
             {
-                MarkNonUniform(context, image, SampledIndexing(texOp));
+                return null;
             }
+
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction s32 = context.TypeS32();
+            SpvInstruction element, component;
+
+            if (!isImage && context.Samplers[texOp.GetTextureSetAndBinding()].IsIndexed)
+            {
+                SpvInstruction entry = context.IAdd(u32, context.Bitcast(u32, context.Get(AggregateType.S32, texOp.GetSource(0))), context.Constant(u32, index));
+                element = context.ShiftRightLogical(u32, entry, context.Constant(u32, 2));
+                component = context.BitwiseAnd(u32, entry, context.Constant(u32, 3));
+            }
+            else
+            {
+                element = context.Constant(s32, index >> 2);
+                component = context.Constant(s32, index & 3);
+            }
+
+            SpvInstruction biasPointer = context.AccessChain(
+                context.TypePointer(StorageClass.Uniform, u32),
+                context.ConstantBuffers[context.Properties.BufferImageBiasBinding],
+                context.Constant(s32, 0),
+                element,
+                component);
+
+            return context.Load(u32, biasPointer);
         }
 
-        // nxnative: the capability a non-uniform index into an array of storage images (or storage texel buffers) needs
-        private static Capability StorageIndexing(AstTextureOperation texOp)
+        private static SpvInstruction BiasBufferImageCoordinate(CodeGenContext context, AstTextureOperation texOp, SpvInstruction coordinate)
         {
-            return (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer
-                ? Capability.StorageTexelBufferArrayNonUniformIndexing
-                : Capability.StorageImageArrayNonUniformIndexing;
-        }
+            SpvInstruction bias = BufferBias(context, texOp);
 
-        // nxnative: the capability a non-uniform index into an array of sampled images (or uniform texel buffers) needs
-        private static Capability SampledIndexing(AstTextureOperation texOp)
-        {
-            return (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer
-                ? Capability.UniformTexelBufferArrayNonUniformIndexing
-                : Capability.SampledImageArrayNonUniformIndexing;
+            if (bias == null)
+            {
+                return coordinate;
+            }
+
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction s32 = context.TypeS32();
+            SpvInstruction original = context.Bitcast(u32, coordinate);
+            SpvInstruction moved = context.IAdd(u32, original, bias);
+            SpvInstruction before = context.ULessThan(context.TypeBool(), moved, bias);
+
+            return context.Bitcast(s32, context.Select(u32, before, original, moved));
         }
 
         private static OperationResult GenerateImageAtomic(CodeGenContext context, AstOperation operation)
@@ -685,7 +714,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
             // Metal's texture atomics (MSL 3.1) cover buffer, 2D, 2D-array and 3D textures of
             // R32Uint / R32Sint; source 1D surfaces arrive here already normalized to 2D.
-            // nxnative: a 64-bit max / min (InstEmitSurface.EmitSuatom, Ampere SURED.U64) on an rg32ui image, value low word then high word.
+            // nxnative: a 64-bit max / min (InstEmitSurface.EmitSuatom, Ampere SURED.U64) on an rg32ui image, value low word then high word. SPIRV-Cross has no 64-bit
+            // atomics ("MSL currently does not support 64-bit atomics"), so it is written as two 32-bit atomics of the same operation on the same texel pointer, low word
+            // first; dmsh_atomic.wide_atomics turns that pair into one texture2d<ulong>::atomic_max / atomic_min on the RG32Uint texture and fails the shader on any other
+            // access of the image. The pair is only ever a marker: it never runs as two 32-bit atomics. After uncraftablexd's PR #1801
             bool wide = bounded && texOp.Format == TextureFormat.R32G32Uint;
             if (wide && (!texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
                 ((texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Minimum && (texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Maximum) ||
@@ -709,7 +741,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction textureIndex = Src(AggregateType.S32);
 
                 image = context.AccessChain(imagePointerType, image, textureIndex);
-                MarkNonUniform(context, image, StorageIndexing(texOp));
+                MarkNonUniform(context, image);
             }
 
             int coordsCount = texOp.Type.Dimensions;
@@ -732,7 +764,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
             else
             {
-                pCoords = Src(AggregateType.S32);
+                pCoords = BiasBufferImageCoordinate(context, texOp, Src(AggregateType.S32));   // nxnative: a buffer image (see BiasBufferImageCoordinate)
             }
 
             SpvInstruction value = Src(componentType);
@@ -845,13 +877,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction textureIndex = Src(AggregateType.S32);
 
                 image = context.AccessChain(declaration.ImagePointerType, image, textureIndex);
-                MarkNonUniform(context, image, StorageIndexing(texOp));
+                MarkNonUniform(context, image);
             }
 
             image = context.Load(declaration.ImageType, image);
             if (isIndexed)
             {
-                MarkNonUniform(context, image, StorageIndexing(texOp));
+                MarkNonUniform(context, image);
             }
 
             int coordsCount = texOp.Type.Dimensions;
@@ -874,7 +906,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
             else
             {
-                pCoords = Src(AggregateType.S32);
+                pCoords = BiasBufferImageCoordinate(context, texOp, Src(AggregateType.S32));   // nxnative: a buffer image (see BiasBufferImageCoordinate)
             }
 
             SpvInstruction imageComponentType = context.GetType(componentType);
@@ -908,13 +940,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction textureIndex = Src(AggregateType.S32);
 
                 image = context.AccessChain(declaration.ImagePointerType, image, textureIndex);
-                MarkNonUniform(context, image, StorageIndexing(texOp));
+                MarkNonUniform(context, image);
             }
 
             image = context.Load(declaration.ImageType, image);
             if (isIndexed)
             {
-                MarkNonUniform(context, image, StorageIndexing(texOp));
+                MarkNonUniform(context, image);
             }
 
             int coordsCount = texOp.Type.Dimensions;
@@ -937,7 +969,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
             else
             {
-                pCoords = Src(AggregateType.S32);
+                pCoords = BiasBufferImageCoordinate(context, texOp, Src(AggregateType.S32));   // nxnative: a buffer image (see BiasBufferImageCoordinate)
             }
 
             AggregateType componentType = texOp.Format.GetComponentType();
@@ -1305,6 +1337,46 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return new OperationResult(AggregateType.FP32, result);
         }
 
+        // The Switch's texture unit weighs sub-texel coordinates with 8 bits. Maxwell rounds a sample's coordinate to
+        // 1/256 of a texel, so a coordinate meant to land on a texel centre stays there; Adreno's finer weights blend in
+        // a trace of the neighbour. TOTK's terrain tiles read their shared-edge heights that way and the two tiles'
+        // edges differed, leaving dotted dark cracks on the ground that blinked as the camera moved. A gather takes the
+        // 2x2 around its coordinate: at a texel centre which 2x2 it picks hangs on the last bit, and Adreno picked the
+        // previous pixel's, shading rows of dark dots (BOTW's half-size AO). Round to 1/256, with a +1/1024 nudge for
+        // gathers so the centre stays the 2x2's top-left texel. As in TOTKDroid 8adbc5c / c02a43f.
+        private static SpvInstruction SnapTextureCoords(
+            CodeGenContext context, SpvInstruction image, SpvInstruction pCoords,
+            SpvInstruction lod, int pCount, float nudge)
+        {
+            SpvInstruction fp32 = context.TypeFP32();
+            SpvInstruction si32 = context.TypeS32();
+            SpvInstruction vecF = context.TypeVector(fp32, pCount);
+            SpvInstruction size = context.ImageQuerySizeLod(context.TypeVector(si32, pCount), image, lod);
+            SpvInstruction sizeF = context.ConvertSToF(vecF, size);
+            SpvInstruction c256 = context.Constant(fp32, 256f);
+            SpvInstruction[] elems = new SpvInstruction[pCount];
+
+            for (int i = 0; i < pCount; i++)
+            {
+                SpvInstruction coord = context.CompositeExtract(fp32, pCoords, i);
+                if (i >= 2) { elems[i] = coord; continue; }   // an array layer passes through unchanged
+                SpvInstruction scale = context.FMul(fp32, context.CompositeExtract(fp32, sizeF, i), c256);
+                SpvInstruction scaled = context.FMul(fp32, coord, scale);
+                SpvInstruction biased = context.FAdd(fp32, scaled, context.Constant(fp32, 0.5f));
+                SpvInstruction rounded = context.Delegates.GlslFloor(fp32, biased);
+                SpvInstruction numerator = nudge != 0 ? context.FAdd(fp32, rounded, context.Constant(fp32, nudge)) : rounded;
+                SpvInstruction div = context.FDiv(fp32, numerator, scale);
+                context.Decorate(scale, Decoration.NoContraction);
+                context.Decorate(scaled, Decoration.NoContraction);
+                context.Decorate(biased, Decoration.NoContraction);
+                if (nudge != 0) context.Decorate(numerator, Decoration.NoContraction);
+                context.Decorate(div, Decoration.NoContraction);
+                elems[i] = div;
+            }
+
+            return context.CompositeConstruct(vecF, elems);
+        }
+
         private static OperationResult GenerateTextureSample(CodeGenContext context, AstOperation operation)
         {
             AstTextureOperation texOp = (AstTextureOperation)operation;
@@ -1378,6 +1450,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             SpvInstruction pCoords = AssemblePVector(pCount);
 
+            if (intCoords && texOp.Type == SamplerType.TextureBuffer)
+            {
+                pCoords = BiasBufferImageCoordinate(context, texOp, pCoords);   // nxnative: a buffer texture (see BiasBufferImageCoordinate)
+            }
+
             if (!intCoords)
             {
                 SpvInstruction nfFp32 = context.TypeFP32();
@@ -1420,6 +1497,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             if (isShadow)
             {
                 dRef = Src(AggregateType.FP32);
+
+                // Maxwell rounds a shadow reference to the depth texture's precision before comparing. TOTK's shadow
+                // cascades are D16 arrays: compared in full float, a lit surface narrowly failed its own compare and
+                // showed black squares in a grid on the Great Sky Island's grass. TOTKDroid ebf93f7.
+                if (isArray)
+                {
+                    SpvInstruction fp32 = context.TypeFP32();
+                    SpvInstruction c65535 = context.Constant(fp32, 65535f);
+                    SpvInstruction rounded = context.Delegates.GlslFloor(
+                        fp32, context.FAdd(fp32, context.FMul(fp32, dRef, c65535), context.Constant(fp32, 0.5f)));
+                    dRef = context.FDiv(fp32, rounded, c65535);
+                }
             }
 
             SpvInstruction[] derivatives = null;
@@ -1521,6 +1610,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 hasLodLevel = true;
             }
 
+            if (!intCoords && (texOp.Type & SamplerType.Mask) == SamplerType.Texture2D)
+            {
+                // A query needs the image, not the sampled image (GenerateTextureQuerySize does the same).
+                SpvInstruction snapImage = context.Image(declaration.ImageType, image);
+                if (isGather)
+                {
+                    pCoords = SnapTextureCoords(context, snapImage, pCoords, context.Constant(context.TypeS32(), 0), pCount, 0.25f);
+                }
+                else if (context.Definitions.Stage == ShaderStage.Vertex && !isShadow && !isMultisample)
+                {
+                    SpvInstruction queryLod = lod != null ? context.ConvertFToS(context.TypeS32(), lod) : context.Constant(context.TypeS32(), 0);
+                    pCoords = SnapTextureCoords(context, snapImage, pCoords, queryLod, pCount, 0f);
+                }
+            }
+
             SpvInstruction compIdx = null;
 
             // textureGather* optional extra component index,
@@ -1577,7 +1681,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             if (intCoords)
             {
                 image = context.Image(declaration.ImageType, image);
-                MarkImageOfIndexed(context, texOp, declaration, image);
             }
 
             SpvInstruction[] operands = operandsList.ToArray();
@@ -1660,7 +1763,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
             image = context.Image(declaration.ImageType, image);
-            MarkImageOfIndexed(context, texOp, declaration, image);
 
             SpvInstruction result = context.ImageQuerySamples(context.TypeS32(), image);
 
@@ -1677,7 +1779,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
 
             image = context.Image(declaration.ImageType, image);
-            MarkImageOfIndexed(context, texOp, declaration, image);
 
             if (texOp.Index == 3)
             {
@@ -1707,6 +1808,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 else
                 {
                     result = context.ImageQuerySize(resultType, image);
+
+                    // nxnative: a buffer texture's view is wider by the elements before its offset (see BiasBufferImageCoordinate): its size leaves them out
+                    if (type == SamplerType.TextureBuffer && BufferBias(context, texOp) is SpvInstruction bias)
+                    {
+                        result = context.ISub(context.TypeS32(), result, context.Bitcast(context.TypeS32(), bias));
+                    }
                 }
 
                 if (dimensions != 1)
@@ -1827,19 +1934,29 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             AstOperation operation,
             Func<SpvInstruction, SpvInstruction, SpvInstruction, SpvInstruction, SpvInstruction, SpvInstruction> emitU)
         {
-            SpvInstruction elemPointer = GetStoragePointer(context, operation, out AggregateType varType);
+            bool bounded = TryGetBoundedStoragePointer(context, operation, out SpvInstruction elemPointer, out AggregateType varType, out SpvInstruction inBounds);
+
+            if (!bounded)
+            {
+                elemPointer = GetStoragePointer(context, operation, out varType);
+            }
 
             SpvInstruction value = context.Get(varType, operation.GetSource(operation.SourcesCount - 1));
 
             SpvInstruction one = context.Constant(context.TypeU32(), 1);
             SpvInstruction zero = context.Constant(context.TypeU32(), 0);
 
-            return new OperationResult(varType, emitU(context.GetType(varType), elemPointer, one, zero, value));
+            return BoundedAtomic(context, varType, bounded ? inBounds : null, () => emitU(context.GetType(varType), elemPointer, one, zero, value));
         }
 
         private static OperationResult GenerateAtomicMemoryCas(CodeGenContext context, AstOperation operation)
         {
-            SpvInstruction elemPointer = GetStoragePointer(context, operation, out AggregateType varType);
+            bool bounded = TryGetBoundedStoragePointer(context, operation, out SpvInstruction elemPointer, out AggregateType varType, out SpvInstruction inBounds);
+
+            if (!bounded)
+            {
+                elemPointer = GetStoragePointer(context, operation, out varType);
+            }
 
             SpvInstruction value0 = context.Get(varType, operation.GetSource(operation.SourcesCount - 2));
             SpvInstruction value1 = context.Get(varType, operation.GetSource(operation.SourcesCount - 1));
@@ -1847,7 +1964,87 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction one = context.Constant(context.TypeU32(), 1);
             SpvInstruction zero = context.Constant(context.TypeU32(), 0);
 
-            return new OperationResult(varType, context.AtomicCompareExchange(context.GetType(varType), elemPointer, one, zero, zero, value1, value0));
+            return BoundedAtomic(context, varType, bounded ? inBounds : null, () => context.AtomicCompareExchange(context.GetType(varType), elemPointer, one, zero, zero, value1, value0));
+        }
+
+        // nxnative: an atomic on a bounded storage buffer (TranslationFlags.MetalStorageBounds) runs only inside the memory the host bound, and outside it gives 0 and leaves
+        // memory alone, as an atomic on an unmapped page of the console's GPU does (its write is dropped). inBounds null: an ordinary atomic
+        private static OperationResult BoundedAtomic(CodeGenContext context, AggregateType varType, SpvInstruction inBounds, Func<SpvInstruction> emit)
+        {
+            if (inBounds == null)
+            {
+                return new OperationResult(varType, emit());
+            }
+
+            SpvInstruction valid = context.Label();
+            SpvInstruction invalid = context.Label();
+            SpvInstruction merge = context.Label();
+            context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+            context.BranchConditional(inBounds, valid, invalid);
+            context.AddLabel(valid);
+            SpvInstruction result = emit();
+            context.Branch(merge);
+            context.AddLabel(invalid);
+            context.Branch(merge);
+            context.AddLabel(merge);
+
+            SpvInstruction type = context.GetType(varType);
+            SpvInstruction zero = varType == AggregateType.S32 ? context.Constant(type, 0) : context.Constant(type, 0u);
+
+            return new OperationResult(varType, context.Phi(type, result, valid, zero, invalid));
+        }
+
+        // nxnative: a storage buffer whose address the shader takes from a game uniform slot or the push constants has no size (TranslationFlags.MetalStorageBounds). On the
+        // console the shader reads the GPU's page table as far as it indexes from that address: the pages mapped there, and 0 for an unmapped one (a sparse pool's page the game
+        // has not mapped; a write there is dropped). The host binds the memory pool, or a sparse pool's mapped run, that holds the address, and a Metal buffer has no bounds of
+        // its own, so a read past the run reached whatever lay after it in the GPU's address space: PRAGMATA's GI voxeliser ef4ad01151918469 reads its surfel colours 0x150000
+        // bytes and more from the base of a 1 GB sparse pool that has 0xc0000 bytes mapped there, and the other memory's bytes became hot colours that the GI spread through the
+        // R53 hangar (GitHub issue #2618). So each access compares its word index with the bound memory, from the host's length table (Constants.NxStorageLengthsBank): the
+        // words readable before the address B and B plus those from it on T, one unsigned comparison idx + B < T for both ends. Out of bounds a load reads word 0 and gives 0, and a
+        // store or an atomic is skipped (BoundedAtomic). → false for another storage kind or an unbounded buffer; the pointer then comes from GetStoragePointer
+        private static bool TryGetBoundedStoragePointer(CodeGenContext context, AstOperation operation, out SpvInstruction pointer, out AggregateType varType, out SpvInstruction inBounds)
+        {
+            pointer = null;
+            inBounds = null;
+            varType = AggregateType.Invalid;
+
+            if (operation.StorageKind != StorageKind.StorageBuffer ||
+                operation.GetSource(0) is not AstOperand { Type: OperandType.Constant } bindingIndex ||
+                !context.Properties.BoundedStorageBuffers.TryGetValue(bindingIndex.Value, out int lengthIndex))
+            {
+                return false;
+            }
+
+            int values = operation.Inst == Instruction.AtomicCompareAndSwap ? 2 : operation.Inst == Instruction.Store || operation.Inst.IsAtomic() ? 1 : 0;
+
+            if (operation.SourcesCount - values != 3 || operation.GetSource(1) is not AstOperand { Type: OperandType.Constant } fieldIndex)
+            {
+                throw new InvalidOperationException($"A storage buffer access with {operation.SourcesCount} sources cannot be bounded (binding {bindingIndex.Value}).");
+            }
+
+            if (context.Properties.StorageLengthsBinding < 0)
+            {
+                throw new InvalidOperationException($"A bounded storage buffer has no length table (binding {bindingIndex.Value}).");
+            }
+
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction s32 = context.TypeS32();
+            SpvInstruction table = context.ConstantBuffers[context.Properties.StorageLengthsBinding];
+
+            SpvInstruction Word(int k) => context.Load(u32, context.AccessChain(context.TypePointer(StorageClass.Uniform, u32), table,
+                context.Constant(s32, 0), context.Constant(s32, k >> 2), context.Constant(s32, k & 3)));
+
+            SpvInstruction before = Word(2 * lengthIndex);
+            SpvInstruction total = Word(2 * lengthIndex + 1);
+            SpvInstruction index = context.Get(AggregateType.S32, operation.GetSource(2));
+            inBounds = context.ULessThan(context.TypeBool(), context.IAdd(u32, context.Bitcast(u32, index), before), total);
+
+            StructureField field = context.Properties.StorageBuffers[bindingIndex.Value].Type.Fields[fieldIndex.Value];
+            varType = field.Type & AggregateType.ElementTypeMask;
+            pointer = context.AccessChain(context.TypePointer(StorageClass.Uniform, context.GetType(varType)), context.StorageBuffers[bindingIndex.Value],
+                context.Get(AggregateType.S32, fieldIndex), context.Select(s32, inBounds, index, context.Constant(s32, 0)));
+
+            return true;
         }
 
         private static OperationResult GenerateLoadOrStore(CodeGenContext context, AstOperation operation, bool isStore)
@@ -1866,6 +2063,38 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             if (!isStore && operation.StorageKind == StorageKind.GlobalMemoryVector)
             {
                 return GenerateRawVectorLoad(context, operation);
+            }
+
+            if (!isStore && operation.StorageKind == StorageKind.ConstantBuffer && TryGenerateBoundedUniformLoad(context, operation, out OperationResult bounded))
+            {
+                return bounded;
+            }
+
+            if (TryGetBoundedStoragePointer(context, operation, out SpvInstruction boundedPointer, out AggregateType boundedType, out SpvInstruction inBounds))
+            {
+                if (isStore)
+                {
+                    SpvInstruction valid = context.Label();
+                    SpvInstruction merge = context.Label();
+                    context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+                    context.BranchConditional(inBounds, valid, merge);
+                    context.AddLabel(valid);
+                    context.Store(boundedPointer, context.Get(boundedType, operation.GetSource(operation.SourcesCount - 1)));
+                    context.Branch(merge);
+                    context.AddLabel(merge);
+
+                    return OperationResult.Invalid;
+                }
+
+                SpvInstruction boundedSpvType = context.GetType(boundedType);
+                SpvInstruction boundedZero = boundedType switch
+                {
+                    AggregateType.FP32 => context.Constant(boundedSpvType, 0f),
+                    AggregateType.S32 => context.Constant(boundedSpvType, 0),
+                    _ => context.Constant(boundedSpvType, 0u),
+                };
+
+                return new OperationResult(boundedType, context.Select(boundedSpvType, inBounds, context.Load(boundedSpvType, boundedPointer), boundedZero));
             }
 
             SpvInstruction pointer = GetStoragePointer(context, operation, out AggregateType varType);
@@ -1929,6 +2158,84 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             return new OperationResult(AggregateType.U32, context.CompositeExtract(context.TypeU32(), value, (SpvLiteralInteger)0));
+        }
+
+        // nxnative: a read of a game uniform slot (TranslationFlags.MetalUniformBounds) gives 0 past the size the game bound, as Maxwell's constant buffers do. Metal has no
+        // bounds of its own: the read reached the guest memory past the binding. Paper Mario: The Thousand-Year Door binds 16 bytes to a slot whose shader reads its light
+        // count at byte 0x900 and loops over that many lights, and the GPU hung on what lay there (GitHub issue #1860).
+        // A read at a fixed offset is an ordinary load: the host knows how far such reads of the slot go (BufferDescriptor.FixedSize) and gives a binding shorter than that
+        // zeros up to there, once a binding instead of a comparison at every read (Donkey Kong Bananza's material shaders have 95 fixed reads in 100 and lost a fifth of the
+        // GPU's time to the comparisons, GitHub issue #2066). Only a read at a computed offset is bounded here: its word index is compared with the slot's size in words, the
+        // u32 the host puts in the size table (Constants.NxUniformSizesBank), and out of bounds it reads row 0 and gives 0, so it reaches no memory past the binding
+        private static bool TryGenerateBoundedUniformLoad(CodeGenContext context, AstOperation operation, out OperationResult result)
+        {
+            result = OperationResult.Invalid;
+
+            if (operation.GetSource(0) is not AstOperand { Type: OperandType.Constant } bindingIndex ||
+                !context.Properties.BoundedConstantBuffers.TryGetValue(bindingIndex.Value, out int sizeIndex))
+            {
+                return false;
+            }
+
+            if (operation.SourcesCount != 4 || operation.GetSource(1) is not AstOperand { Type: OperandType.Constant } fieldIndex)
+            {
+                throw new InvalidOperationException($"A uniform slot read with {operation.SourcesCount} sources cannot be bounded (binding {bindingIndex.Value}).");
+            }
+
+            IAstNode vecNode = operation.GetSource(2);
+            IAstNode elemNode = operation.GetSource(3);
+
+            if (vecNode is AstOperand { Type: OperandType.Constant } fixedVec && elemNode is AstOperand { Type: OperandType.Constant } fixedElem)
+            {
+                // The host's zeros reach as far as the structured program saw fixed reads (ResourceManager.NoteUniformRead): a read it did not count would be unbounded
+                if (fixedVec.Value * 4 + fixedElem.Value >= context.Properties.FixedUniformWords[sizeIndex])
+                {
+                    throw new InvalidOperationException($"A uniform slot read at fixed word {fixedVec.Value * 4 + fixedElem.Value} is past the slot's fixed extent of {context.Properties.FixedUniformWords[sizeIndex]} words (binding {bindingIndex.Value}).");
+                }
+
+                return false;
+            }
+
+            if (context.Properties.UniformSizesBinding < 0)
+            {
+                throw new InvalidOperationException($"A uniform slot read at a computed offset has no size table (binding {bindingIndex.Value}).");
+            }
+
+            StructureField field = context.Properties.ConstantBuffers[bindingIndex.Value].Type.Fields[fieldIndex.Value];
+            AggregateType varType = field.Type & AggregateType.ElementTypeMask;
+            SpvInstruction type = context.GetType(varType);
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction s32 = context.TypeS32();
+
+            SpvInstruction sizePointer = context.AccessChain(
+                context.TypePointer(StorageClass.Uniform, u32),
+                context.ConstantBuffers[context.Properties.UniformSizesBinding],
+                context.Constant(s32, 0),
+                context.Constant(s32, sizeIndex >> 2),
+                context.Constant(s32, sizeIndex & 3));
+            SpvInstruction sizeWords = context.ShiftRightLogical(u32, context.Load(u32, sizePointer), context.Constant(u32, 2u));
+
+            SpvInstruction vec = context.Get(AggregateType.S32, vecNode);
+            SpvInstruction elem = context.Get(AggregateType.S32, elemNode);
+            SpvInstruction word = context.BitwiseOr(u32, context.ShiftLeftLogical(u32, context.Bitcast(u32, vec), context.Constant(u32, 2u)), context.Bitcast(u32, elem));
+            SpvInstruction inBounds = context.ULessThan(context.TypeBool(), word, sizeWords);
+
+            SpvInstruction pointer = context.AccessChain(
+                context.TypePointer(StorageClass.Uniform, type),
+                context.ConstantBuffers[bindingIndex.Value],
+                context.Get(AggregateType.S32, fieldIndex),
+                context.Select(s32, inBounds, vec, context.Constant(s32, 0)),
+                elem);
+            SpvInstruction zero = varType switch
+            {
+                AggregateType.FP32 => context.Constant(type, 0f),
+                AggregateType.U32 => context.Constant(type, 0u),
+                AggregateType.S32 => context.Constant(type, 0),
+                _ => throw new InvalidOperationException($"A uniform slot read of type {varType} cannot be bounded."),
+            };
+
+            result = new OperationResult(varType, context.Select(type, inBounds, context.Load(type, pointer), zero));
+            return true;
         }
 
         private static SpvInstruction GetStoragePointer(CodeGenContext context, AstOperation operation, out AggregateType varType)
@@ -2217,7 +2524,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction textureIndex = context.Get(AggregateType.S32, texOp.GetSource(srcIndex++));
 
                 image = context.AccessChain(declaration.SampledImagePointerType, image, textureIndex);
-                MarkNonUniform(context, image, SampledIndexing(texOp));
+                MarkNonUniform(context, image, declaration.IsShaderIndexed);
             }
 
             if (texOp.IsSeparate)
@@ -2225,7 +2532,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 image = context.Load(declaration.ImageType, image);
                 if (imageIndexed)
                 {
-                    MarkNonUniform(context, image, SampledIndexing(texOp));
+                    MarkNonUniform(context, image, declaration.IsShaderIndexed);
                 }
 
                 SamplerDeclaration samplerDeclaration = context.Samplers[texOp.GetSamplerSetAndBinding()];
@@ -2238,19 +2545,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     SpvInstruction samplerIndex = context.Get(AggregateType.S32, texOp.GetSource(srcIndex++));
 
                     sampler = context.AccessChain(samplerDeclaration.SampledImagePointerType, sampler, samplerIndex);
-                    MarkNonUniform(context, sampler, Capability.SampledImageArrayNonUniformIndexing);
+                    MarkNonUniform(context, sampler, samplerDeclaration.IsShaderIndexed);
                 }
 
                 sampler = context.Load(samplerDeclaration.ImageType, sampler);
                 if (samplerIndexed)
                 {
-                    MarkNonUniform(context, sampler, Capability.SampledImageArrayNonUniformIndexing);
+                    MarkNonUniform(context, sampler, samplerDeclaration.IsShaderIndexed);
                 }
 
                 image = context.SampledImage(declaration.SampledImageType, image, sampler);
                 if (imageIndexed || samplerIndexed)
                 {
-                    MarkNonUniform(context, image, imageIndexed ? SampledIndexing(texOp) : Capability.SampledImageArrayNonUniformIndexing);
+                    MarkNonUniform(context, image, declaration.IsShaderIndexed || samplerDeclaration.IsShaderIndexed);
                 }
             }
             else
@@ -2258,7 +2565,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 image = context.Load(declaration.SampledImageType, image);
                 if (imageIndexed)
                 {
-                    MarkNonUniform(context, image, SampledIndexing(texOp));
+                    MarkNonUniform(context, image, declaration.IsShaderIndexed);
                 }
             }
 
