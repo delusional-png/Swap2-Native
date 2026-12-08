@@ -1882,3 +1882,359 @@ fail:
     return NULL;
 #undef FAIL
 }
+
+enum { LG_GLCompute = 5, LG_SCFunction = 7, LG_OpIAdd = 128, LG_OpLogicalOr = 166, LG_OpLogicalAnd = 167, LG_OpLogicalNot = 168, LG_OpULessThan = 176, LG_OpControlBarrier = 224 };
+typedef struct {
+    uint32_t id, merge_id;
+    size_t start, end, term_w, merge_w, loop_merge_w, last_var_end;
+    uint8_t has_phi, has_barrier, patch;
+} lg_blk;
+typedef struct {
+    size_t start, end;
+    lg_blk *blks;
+    int nblks, cap, patched;
+} lg_fn;
+static int lg_lit(uint32_t op, uint32_t k, int sw_step) {
+    if (op == OpSwitch) return k >= 3 && ((k - 3) % (uint32_t)sw_step) != (uint32_t)(sw_step - 1);
+    if (op == OpVariable) return k == 3;
+    if (op == OpCopyMemory) return k >= 3;
+    if (op == OpCopyMemorySized) return k >= 4;
+    if (op == 8) return k >= 2;   // OpLine
+    return pf_lit(op, k);
+}
+uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t *out_nw, int *guarded, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    if (out_nw) *out_nw = 0;
+    if (guarded) *guarded = 0;
+    if (err && errn) err[0] = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) { if (err && errn) snprintf(err, errn, "not SPIR-V"); return NULL; }
+    if (!cap) return NULL;
+    uint32_t bound = w[3];
+    if (!bound) { if (err && errn) snprintf(err, errn, "bad bound"); return NULL; }
+
+    vec_t o = {0};
+    int32_t *id_to_blk = malloc((size_t)bound * sizeof *id_to_blk);
+    uint8_t *is_i64_t = calloc(bound, 1), *is_i64_v = calloc(bound, 1), *def_in_loop = calloc(bound, 1);
+    uint32_t *marked = calloc(bound, sizeof *marked);
+    uint8_t *vis = NULL;
+    int *q = NULL;
+    size_t vis_cap = 0;
+    lg_fn *fns = NULL;
+    int nfns = 0, fn_cap = 0;
+    if (!id_to_blk || !is_i64_t || !is_i64_v || !def_in_loop || !marked) FAIL("out of memory");
+
+    uint32_t eps[16]; int nep = 0;
+    uint32_t t_u32 = 0, t_bool = 0, p_fn_u32 = 0, c0 = 0, c1 = 0, c_cap = 0;
+    size_t first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (first_fn == nw) {
+            if (op == OpEntryPoint && len >= 4 && w[i + 1] == LG_GLCompute && nep < 16) eps[nep++] = w[i + 2];
+            else if (op == OpTypeInt && len == 4 && w[i + 1] < bound) {
+                if (w[i + 2] == 64) is_i64_t[w[i + 1]] = 1;
+                if (w[i + 2] == 32 && !w[i + 3] && !t_u32) t_u32 = w[i + 1];
+            } else if (op == OpTypeBool && len == 2 && w[i + 1] < bound && !t_bool) t_bool = w[i + 1];
+            else if (op == OpTypePointer && len == 4 && w[i + 1] < bound && w[i + 2] == LG_SCFunction && t_u32 && w[i + 3] == t_u32 && !p_fn_u32) p_fn_u32 = w[i + 1];
+            else if (op == OpConstant && len == 4 && w[i + 2] < bound && t_u32 && w[i + 1] == t_u32) {
+                if (w[i + 3] == 0 && !c0) c0 = w[i + 2];
+                if (w[i + 3] == 1 && !c1) c1 = w[i + 2];
+                if (w[i + 3] == cap && !c_cap) c_cap = w[i + 2];
+            } else if (!pf_no_result(op) && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && is_i64_t[w[i + 1]]) {
+                is_i64_v[w[i + 2]] = 1;
+            }
+        }
+        if (op == OpFunction) {
+            if (len < 5) FAIL("bad OpFunction at word %zu", i);
+            if (first_fn == nw) first_fn = i;
+            int is_ep = 0;
+            for (int e = 0; e < nep; e++) if (eps[e] == w[i + 2]) { is_ep = 1; break; }
+            if (!is_ep) { i += len; continue; }
+            if (nfns == fn_cap) {
+                int nc = fn_cap ? fn_cap * 2 : 4;
+                lg_fn *p = realloc(fns, (size_t)nc * sizeof *fns);
+                if (!p) FAIL("out of memory");
+                fns = p; fn_cap = nc;
+            }
+            lg_fn *fn = &fns[nfns++];
+            memset(fn, 0, sizeof *fn);
+            fn->start = i;
+            size_t j = i + len;
+            lg_blk *cur = NULL;
+            while (j < nw) {
+                uint32_t jop = w[j] & 0xffff, jlen = w[j] >> 16;
+                if (!jlen || j + jlen > nw) FAIL("bad instruction at word %zu", j);
+                if (jop == OpFunctionEnd) {
+                    if (cur) FAIL("unterminated block before OpFunctionEnd");
+                    fn->end = j;
+                    j += jlen;
+                    break;
+                }
+                if (jop == OpFunctionParameter) {
+                    if (jlen >= 3 && w[j + 1] < bound && w[j + 2] < bound && is_i64_t[w[j + 1]]) is_i64_v[w[j + 2]] = 1;
+                    j += jlen; continue;
+                }
+                if (!cur) {
+                    if (jop == OpLabel) {
+                        if (jlen != 2 || w[j + 1] >= bound) FAIL("bad OpLabel at word %zu", j);
+                        if (fn->nblks == fn->cap) {
+                            int nc = fn->cap ? fn->cap * 2 : 32;
+                            lg_blk *bp = realloc(fn->blks, (size_t)nc * sizeof *bp);
+                            if (!bp) FAIL("out of memory");
+                            fn->blks = bp; fn->cap = nc;
+                        }
+                        cur = &fn->blks[fn->nblks++];
+                        memset(cur, 0, sizeof *cur);
+                        cur->id = w[j + 1];
+                        cur->start = j;
+                        cur->last_var_end = j + jlen;
+                    }
+                    j += jlen; continue;
+                }
+                if (jop == OpLabel) FAIL("nested OpLabel without terminator at word %zu", j);
+                if (jop == OpVariable) cur->last_var_end = j + jlen;
+                else if (jop == OpPhi) cur->has_phi = 1;
+                else if (jop == LG_OpControlBarrier) cur->has_barrier = 1;
+                else if (jop == OpLoopMerge) { if (jlen < 4) FAIL("bad OpLoopMerge at word %zu", j); cur->loop_merge_w = cur->merge_w = j; }
+                else if (jop == OpSelectionMerge) { if (jlen < 3) FAIL("bad OpSelectionMerge at word %zu", j); cur->merge_w = j; }
+                if (!pf_no_result(jop) && jlen >= 3 && w[j + 1] < bound && w[j + 2] < bound && is_i64_t[w[j + 1]]) is_i64_v[w[j + 2]] = 1;
+                if (is_term(jop)) {
+                    cur->term_w = j;
+                    cur->end = j + jlen;
+                    cur = NULL;
+                }
+                j += jlen;
+            }
+            if (!fn->end) FAIL("missing OpFunctionEnd");
+            i = j;
+            continue;
+        }
+        i += len;
+    }
+    if (!nep || !nfns) goto cleanup;
+
+    int total_guarded = 0;
+    for (int fi = 0; fi < nfns; fi++) {
+        lg_fn *fn = &fns[fi];
+        if (!fn->nblks) continue;
+        if ((size_t)fn->nblks > vis_cap) {
+            size_t nc = (size_t)fn->nblks;
+            uint8_t *vp = realloc(vis, nc);
+            int *qp = realloc(q, nc * sizeof *qp);
+            if (!vp || !qp) { free(vp ? vp : vis); free(qp ? qp : q); vis = NULL; q = NULL; FAIL("out of memory"); }
+            vis = vp; q = qp; vis_cap = nc;
+        }
+        for (uint32_t k = 0; k < bound; k++) id_to_blk[k] = -1;
+        for (int b = 0; b < fn->nblks; b++) {
+            if (id_to_blk[fn->blks[b].id] >= 0) FAIL("duplicate block id %u", fn->blks[b].id);
+            id_to_blk[fn->blks[b].id] = b;
+        }
+        for (int b_h = 0; b_h < fn->nblks; b_h++) {
+            if (!fn->blks[b_h].loop_merge_w) continue;
+            size_t lm = fn->blks[b_h].loop_merge_w;
+            uint32_t merge_id = w[lm + 1];
+            int b_m = merge_id < bound ? id_to_blk[merge_id] : -1;
+            if (b_m < 0) FAIL("bad loop merge target %u", merge_id);
+
+            memset(vis, 0, (size_t)fn->nblks);
+            int qh = 0, qt = 0, has_barrier = 0;
+            vis[b_h] = 1; q[qt++] = b_h;
+            while (qh < qt) {
+                int c = q[qh++];
+                if (fn->blks[c].has_barrier) has_barrier = 1;
+                size_t t = fn->blks[c].term_w;
+                uint32_t top = w[t] & 0xffff, tlen = w[t] >> 16;
+                if (top == OpBranch && tlen >= 2) {
+                    uint32_t tid = w[t + 1];
+                    int sb = tid < bound ? id_to_blk[tid] : -1;
+                    if (sb > b_h && sb != b_m && !vis[sb]) { vis[sb] = 1; q[qt++] = sb; }
+                } else if (top == OpBranchConditional && tlen >= 4) {
+                    for (int s = 0; s < 2; s++) {
+                        uint32_t tid = w[t + 2 + s];
+                        int sb = tid < bound ? id_to_blk[tid] : -1;
+                        if (sb > b_h && sb != b_m && !vis[sb]) { vis[sb] = 1; q[qt++] = sb; }
+                    }
+                } else if (top == OpSwitch && tlen >= 3) {
+                    uint32_t def_id = w[t + 2];
+                    int db = def_id < bound ? id_to_blk[def_id] : -1;
+                    if (db > b_h && db != b_m && !vis[db]) { vis[db] = 1; q[qt++] = db; }
+                    int step = (w[t + 1] < bound && is_i64_v[w[t + 1]]) ? 3 : 2;
+                    for (uint32_t k = 3 + (uint32_t)(step - 1); k < tlen; k += (uint32_t)step) {
+                        uint32_t tid = w[t + k];
+                        int sb = tid < bound ? id_to_blk[tid] : -1;
+                        if (sb > b_h && sb != b_m && !vis[sb]) { vis[sb] = 1; q[qt++] = sb; }
+                    }
+                }
+            }
+            if (has_barrier) continue;
+
+            size_t term = fn->blks[b_h].term_w;
+            uint32_t top = w[term] & 0xffff, tlen = w[term] >> 16;
+            if (top == OpBranchConditional && tlen >= 4 && (w[term + 2] == merge_id || w[term + 3] == merge_id)) {
+                fn->blks[b_h].patch = (w[term + 3] == merge_id) ? 1 : 2;
+                fn->patched = 1;
+                total_guarded++;
+                continue;
+            }
+            int try_inloop = 0;
+            if (top == OpBranch && tlen >= 2 && w[term + 1] != merge_id) {
+                if (!fn->blks[b_m].has_phi) {
+                    uint32_t nmarked = 0;
+                    for (int b = 0; b < fn->nblks; b++) {
+                        if (!vis[b] || b == b_h) continue;
+                        for (size_t p = fn->blks[b].start; p < fn->blks[b].end; p += w[p] >> 16) {
+                            uint32_t pop = w[p] & 0xffff, plen = w[p] >> 16;
+                            if (!pf_no_result(pop) && plen >= 3 && w[p + 2] < bound && !def_in_loop[w[p + 2]]) {
+                                def_in_loop[w[p + 2]] = 1;
+                                marked[nmarked++] = w[p + 2];
+                            }
+                        }
+                    }
+                    int used_outside = 0;
+                    for (int u = 0; u < fn->nblks && nmarked && !used_outside; u++) {
+                        if (vis[u]) continue;
+                        for (size_t p = fn->blks[u].start; p < fn->blks[u].end && !used_outside; p += w[p] >> 16) {
+                            uint32_t pop = w[p] & 0xffff, plen = w[p] >> 16;
+                            int sw_step = (pop == OpSwitch && plen >= 2 && w[p + 1] < bound && is_i64_v[w[p + 1]]) ? 3 : 2;
+                            uint32_t k0 = (!pf_no_result(pop) && plen >= 3) ? 3 : (pop == OpLabel ? 2 : 1);
+                            for (uint32_t k = k0; k < plen; k++) {
+                                if (lg_lit(pop, k, sw_step)) continue;
+                                if (w[p + k] < bound && def_in_loop[w[p + k]]) { used_outside = 1; break; }
+                            }
+                        }
+                    }
+                    for (uint32_t m = 0; m < nmarked; m++) def_in_loop[marked[m]] = 0;
+                    if (!used_outside) {
+                        fn->blks[b_h].patch = 3;
+                        fn->blks[b_h].merge_id = merge_id;
+                        fn->patched = 1;
+                        total_guarded++;
+                        continue;
+                    }
+                }
+                try_inloop = 1;
+            } else if (top == OpBranchConditional && tlen >= 4) {
+                try_inloop = 1;
+            }
+            if (try_inloop) {
+                for (int b = b_h + 1; b < fn->nblks; b++) {
+                    if (!vis[b]) continue;
+                    size_t bt = fn->blks[b].term_w;
+                    uint32_t btop = w[bt] & 0xffff, btlen = w[bt] >> 16;
+                    if (btop == OpBranchConditional && btlen >= 4 && (w[bt + 2] == merge_id || w[bt + 3] == merge_id)) {
+                        if (!fn->blks[b].patch) {
+                            fn->blks[b].patch = (w[bt + 3] == merge_id) ? 1 : 2;
+                            fn->patched = 1;
+                            total_guarded++;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!total_guarded) goto cleanup;
+
+    uint32_t nb = bound;
+    uint32_t mk_u32 = t_u32 ? 0 : nb++; if (!t_u32) t_u32 = mk_u32;
+    uint32_t mk_bool = t_bool ? 0 : nb++; if (!t_bool) t_bool = mk_bool;
+    uint32_t mk_pfn = p_fn_u32 ? 0 : nb++; if (!p_fn_u32) p_fn_u32 = mk_pfn;
+    uint32_t mk_c0 = c0 ? 0 : nb++; if (!c0) c0 = mk_c0;
+    uint32_t mk_c1 = c1 ? 0 : nb++; if (!c1) c1 = mk_c1;
+    uint32_t mk_ccap = 0;
+    if (!c_cap) {
+        if (cap == 0) c_cap = c0;
+        else if (cap == 1) c_cap = c1;
+        else { mk_ccap = nb++; c_cap = mk_ccap; }
+    }
+
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    int cur_fn = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t len = w[i] >> 16;
+        if (i == first_fn) {
+            if (mk_u32) { uint32_t x[4] = {4u << 16 | OpTypeInt, mk_u32, 32, 0}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (mk_bool) { uint32_t x[2] = {2u << 16 | OpTypeBool, mk_bool}; if (!put_n(&o, x, 2)) FAIL("out of memory"); }
+            if (mk_pfn) { uint32_t x[4] = {4u << 16 | OpTypePointer, mk_pfn, LG_SCFunction, t_u32}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (mk_c0) { uint32_t x[4] = {4u << 16 | OpConstant, t_u32, mk_c0, 0}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (mk_c1) { uint32_t x[4] = {4u << 16 | OpConstant, t_u32, mk_c1, 1}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (mk_ccap) { uint32_t x[4] = {4u << 16 | OpConstant, t_u32, mk_ccap, cap}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+        }
+        while (cur_fn < nfns && fns[cur_fn].start < i) cur_fn++;
+        if (cur_fn < nfns && fns[cur_fn].start == i && fns[cur_fn].patched) {
+            const lg_fn *fn = &fns[cur_fn];
+            uint32_t cnt = nb++;
+            if (!put_n(&o, w + fn->start, fn->blks[0].start - fn->start)) FAIL("out of memory");
+            for (int b = 0; b < fn->nblks; b++) {
+                const lg_blk *blk = &fn->blks[b];
+                size_t insert_at = blk->term_w;
+                if (blk->patch && blk->merge_w && blk->merge_w + (w[blk->merge_w] >> 16) == blk->term_w) insert_at = blk->merge_w;
+                size_t var_ins = (b == 0) ? blk->last_var_end : 0;
+                uint32_t cond_id = 0;
+                for (size_t j = blk->start; j < blk->end;) {
+                    uint32_t jlen = w[j] >> 16;
+                    if (b == 0 && j == var_ins) {
+                        uint32_t vx[7] = {4u << 16 | OpVariable, p_fn_u32, cnt, LG_SCFunction, 3u << 16 | OpStore, cnt, c0};
+                        if (!put_n(&o, vx, 7)) FAIL("out of memory");
+                    }
+                    if (blk->patch && j == insert_at) {
+                        uint32_t v = nb++, nv = nb++, ok = nb++;
+                        uint32_t gx[17] = {
+                            4u << 16 | OpLoad, t_u32, v, cnt,
+                            5u << 16 | LG_OpIAdd, t_u32, nv, v, c1,
+                            3u << 16 | OpStore, cnt, nv,
+                            5u << 16 | LG_OpULessThan, t_bool, ok, v, c_cap
+                        };
+                        if (!put_n(&o, gx, 17)) FAIL("out of memory");
+                        if (blk->patch == 1) {
+                            uint32_t nc = nb++;
+                            uint32_t cx[5] = {5u << 16 | LG_OpLogicalAnd, t_bool, nc, w[blk->term_w + 1], ok};
+                            if (!put_n(&o, cx, 5)) FAIL("out of memory");
+                            cond_id = nc;
+                        } else if (blk->patch == 2) {
+                            uint32_t nok = nb++, nc = nb++;
+                            uint32_t cx[9] = {4u << 16 | LG_OpLogicalNot, t_bool, nok, ok, 5u << 16 | LG_OpLogicalOr, t_bool, nc, w[blk->term_w + 1], nok};
+                            if (!put_n(&o, cx, 9)) FAIL("out of memory");
+                            cond_id = nc;
+                        } else {
+                            cond_id = ok;
+                        }
+                    }
+                    if (blk->patch && j == blk->term_w) {
+                        if (blk->patch == 1 || blk->patch == 2) {
+                            if (!put_n(&o, w + j, jlen)) FAIL("out of memory");
+                            o.w[o.n - jlen + 1] = cond_id;
+                        } else {
+                            uint32_t bx[4] = {4u << 16 | OpBranchConditional, cond_id, w[j + 1], blk->merge_id};
+                            if (!put_n(&o, bx, 4)) FAIL("out of memory");
+                        }
+                        j += jlen;
+                        continue;
+                    }
+                    if (!put_n(&o, w + j, jlen)) FAIL("out of memory");
+                    j += jlen;
+                }
+            }
+            uint32_t elen = w[fn->end] >> 16;
+            if (!put_n(&o, w + fn->end, elen)) FAIL("out of memory");
+            i = fn->end + elen;
+            continue;
+        }
+        if (!put_n(&o, w + i, len)) FAIL("out of memory");
+        i += len;
+    }
+    o.w[3] = nb;
+    *out_nw = o.n;
+    *guarded = total_guarded;
+    for (int fi = 0; fi < nfns; fi++) free(fns[fi].blks);
+    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked);
+    return o.w;
+
+fail:
+    free(o.w);
+cleanup:
+    for (int fi = 0; fi < nfns; fi++) free(fns[fi].blks);
+    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked);
+    return NULL;
+#undef FAIL
+}

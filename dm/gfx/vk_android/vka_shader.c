@@ -517,6 +517,23 @@ static void fsum(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     if (k <= 4 || k % 64 == 0) VLOG("float atomic adds summed across the subgroup first (DM_VK_FSUM): %d modules, %lld calls so far (%016llx: %d)", k, all, (unsigned long long)key, nc);
     free(*w); *w = o; *nb = on * 4;
 }
+// DM_VK_LOOP_GUARD=<cap> (default 0 = off): bounds each structured loop without OpControlBarrier in a compute shader's entry function to at most cap iterations
+// (vka_spv_loop_guard), to isolate or work around infinite-loop GPU hangs on the first 3D frame. Logged for the first few patched modules
+static void loop_guard(uint64_t key, int stage, uint32_t **w, size_t *nb) {
+    if (stage != DMSH_VK_STAGE_CS) return;
+    int cap = VKA_ENV("DM_VK_LOOP_GUARD", 0);
+    if (cap <= 0) return;
+    size_t on = 0; int ng = 0; char e[256] = "";
+    uint32_t *o = vka_spv_loop_guard(*w, *nb / 4, (uint32_t)cap, &on, &ng, e, sizeof e);
+    if (!o) {
+        if (e[0]) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("compute shader %016llx: loop guard not added (%s)", (unsigned long long)key, e); }
+        return;
+    }
+    static _Atomic int nm; static _Atomic long long nla;
+    long long all = atomic_fetch_add(&nla, ng) + ng; int k = atomic_fetch_add(&nm, 1) + 1;
+    if (k <= 8 || k % 64 == 0) VLOG("compute shader %016llx: guarded %d loops (cap %d, DM_VK_LOOP_GUARD; %d modules, %lld loops so far)", (unsigned long long)key, ng, cap, k, all);
+    free(*w); *w = o; *nb = on * 4;
+}
 static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) {
     size_t nb = 0; uint32_t *w = spv_override(key, m->variant, &nb);
     if (!w) w = vka_shlib_spirv(L, m, &nb, err, errn);
@@ -528,6 +545,7 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     if (m->variant == DMSH_VK_MOD_MESH_COMPUTE) mesh_exact(key, &w, &nb);
     gm_page(key, &w, &nb);
     fsum(key, stage, &w, &nb);
+    loop_guard(key, stage, &w, &nb);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = lib_csm(&ci, &mod);
     free(w);
@@ -670,7 +688,8 @@ VkShaderModule vka_shader_img_module(vka_shader *s, const vka_imgrt *rt) {
     if (w) mesh_fragment(s->e, w, &nb);
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage >= DMSH_VK_STAGE_TS && !V.mesh ? DMSH_VK_STAGE_CS : s->e->stage, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_img_retype(w, nb / 4, sel, n, &on, err, sizeof err) : NULL;
-    if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
+    if (o) { size_t ob = on * 4; loop_guard(s->key, s->e->stage >= DMSH_VK_STAGE_TS && !V.mesh ? DMSH_VK_STAGE_CS : s->e->stage, &o, &ob);
+             VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ob, .pCode = o};
              VkResult r = lib_csm(&ci, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else own = 1; }
     free(w); free(o);
     char q[160]; size_t qn = 0; q[0] = 0;

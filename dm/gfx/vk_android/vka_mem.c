@@ -47,7 +47,12 @@ typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAdd
 static seg_t *g_sg; static int g_nsg, g_sgcap;   // sorted by lo, disjoint
 // Bumped (under g_rw for writing) whenever a segment comes or goes: the replay's per-thread lookup cache (vka_addr, vka_addr_run) holds while it stands
 static _Atomic uint64_t g_sg_gen = 1;
-uint64_t vka_mem_gen(void) { return atomic_load_explicit(&g_sg_gen, memory_order_acquire); }   // (vka_draw.c gmem_map: the table is kept while it stands)
+uint64_t nvn_sparse_gen(void) __attribute__((weak));
+int nvn_sparse_chunks(uint64_t *vlo, uint64_t *vhi, uint64_t *phys, int max) __attribute__((weak));
+uint64_t vka_mem_gen(void) {   // (vka_draw.c gmem_map: the table is kept while it stands)
+    uint64_t g = atomic_load_explicit(&g_sg_gen, memory_order_acquire);
+    return g ^ (nvn_sparse_gen ? nvn_sparse_gen() * 0x9E3779B97F4A7C15ull : 0);
+}
 static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_pl = PTHREAD_MUTEX_INITIALIZER;   // table changes and placements, one at a time (see Locks above)
 static int lock_whole(void) { static int v = -1; if (v < 0) { v = VKA_ENV("DM_VK_MEM_LOCK_WHOLE", 0) != 0; if (v) VLOG("DM_VK_MEM_LOCK_WHOLE=1: placements hold the segment table's write lock (lookups wait for them)"); } return v; }
@@ -836,7 +841,7 @@ static void bv_drop(VkBuffer b) {
 VkBufferView vka_buf_view(uint64_t addr, uint64_t bytes, VkFormat f, uint32_t texel, int storage, int atomic, uint64_t *range, char *why, size_t nwhy) {
     VkBuffer b; VkDeviceSize off; storage = !!storage;
     if (!texel || !bytes) { snprintf(why, nwhy, "no elements"); return VK_NULL_HANDLE; }
-    uint64_t run = vka_addr_run(addr, bytes, &b, &off);
+    uint64_t run = vka_gpu_addr_run(addr, bytes, &b, &off);
     if (!run) { snprintf(why, nwhy, "its storage at %#llx is not in placed guest memory", (unsigned long long)addr); return VK_NULL_HANDLE; }
     // The offset rule of Vulkan 1.3 (texel buffer alignment): a multiple of the alignment in bytes, or of one texel when the device takes single-texel alignment, a texel
     // of a 3-component format counting as one component (VUID-VkBufferViewCreateInfo-buffer-02750 / 02751). The segments carry both texel buffer usages (seg_buffer), so
@@ -873,17 +878,78 @@ VkBufferView vka_buf_view(uint64_t addr, uint64_t bytes, VkFormat f, uint32_t te
     return v;
 }
 
-// The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
+// The placed segments and sparse virtual pool runs in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
+typedef struct { uint64_t lo, hi, bda; } mem_chunk_t;
+static int mem_chunk_cmp(const void *a, const void *b) {
+    const mem_chunk_t *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    return 0;
+}
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
-    pthread_rwlock_rdlock(&g_rw);
-    int n = 0, i = 0; for (; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
-    if (n == max && n < g_nsg) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
-    if (VKA_ENV("DM_VK_GMEM_LOG", 0)) {
-        static int last_n, last_all; int all = 0; for (int k = 0; k < g_nsg; k++) if (g_sg[k].bda) all++;
-        if (n != last_n || all != last_all) { last_n = n; last_all = all;
-            VLOG("gmem table: %d of %d placed segments, kept [%#lx, %#lx), first left out %#lx", n, all, n ? (unsigned long)lo[0] : 0ul, n ? (unsigned long)hi[n - 1] : 0ul, i < g_nsg ? (unsigned long)g_sg[i].lo : 0ul); }
+    if (max <= 0 || !lo || !hi || !bda) return 0;
+    uint64_t *vbuf = NULL, *vlo = NULL, *vhi = NULL, *vphys = NULL;
+    int nv = 0;
+    if (nvn_sparse_chunks && VKA_ENV("DM_VK_SPARSE_GMEM", 1)) {
+        vbuf = malloc((size_t)max * 3 * sizeof(uint64_t));
+        if (vbuf) {
+            vlo = vbuf; vhi = vbuf + max; vphys = vbuf + 2 * max;
+            nv = nvn_sparse_chunks(vlo, vhi, vphys, max);
+            for (int j = 0; j < nv; j++) {
+                uint64_t len = vhi[j] - vlo[j];
+                if (len) mtl_pool_need((const void *)(uintptr_t)vphys[j], len, "a virtual pool in raw global memory");
+            }
+        }
     }
+    pthread_rwlock_rdlock(&g_rw);
+    int n = 0, i = 0;
+    for (; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
+    int vadded = 0, vtrunc = 0;
+    for (int j = 0; j < nv && n < max; j++) {
+        uint64_t len = vhi[j] - vlo[j], off = 0;
+        while (off < len && n < max) {
+            uintptr_t pa = (uintptr_t)(vphys[j] + off);
+            int k = sg_find(pa);
+            if (k < 0 || pa >= g_sg[k].hi) {
+                if (k + 1 < g_nsg && g_sg[k + 1].lo < (uintptr_t)(vphys[j] + len)) {
+                    off = (uint64_t)(g_sg[k + 1].lo - (uintptr_t)vphys[j]);
+                    continue;
+                }
+                break;
+            }
+            uint64_t seg_rem = (uint64_t)(g_sg[k].hi - pa), run_rem = len - off;
+            uint64_t take = seg_rem < run_rem ? seg_rem : run_rem;
+            if (g_sg[k].bda) {
+                lo[n] = vlo[j] + off;
+                hi[n] = vlo[j] + off + take;
+                bda[n] = g_sg[k].bda + (uint64_t)(pa - g_sg[k].lo);
+                n++; vadded++;
+            }
+            off += take;
+        }
+        if (off < len && n == max) { vtrunc = 1; break; }
+    }
+    int gmem_log = VKA_ENV("DM_VK_GMEM_LOG", 0);
+    int all = 0; uintptr_t left_out = i < g_nsg ? g_sg[i].lo : 0;
+    int trunc_phys = (n == max && i < g_nsg);
+    if (gmem_log) { for (int k = 0; k < g_nsg; k++) if (g_sg[k].bda) all++; }
     pthread_rwlock_unlock(&g_rw);
+    if (vadded > 0 && vbuf) {
+        mem_chunk_t *cs = (mem_chunk_t *)vbuf;
+        for (int k = 0; k < n; k++) cs[k] = (mem_chunk_t){lo[k], hi[k], bda[k]};
+        qsort(cs, (size_t)n, sizeof *cs, mem_chunk_cmp);
+        for (int k = 0; k < n; k++) { lo[k] = cs[k].lo; hi[k] = cs[k].hi; bda[k] = cs[k].bda; }
+        static _Atomic int vlogged;
+        if (!atomic_exchange(&vlogged, 1))
+            VLOG("gmem table: added %d virtual-pool runs (%d total entries)", vadded, n);
+    }
+    free(vbuf);
+    if (trunc_phys || vtrunc) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
+    if (gmem_log) {
+        static int last_n, last_all;
+        if (n != last_n || all != last_all) { last_n = n; last_all = all;
+            VLOG("gmem table: %d of %d placed segments, kept [%#lx, %#lx), first left out %#lx", n, all, n ? (unsigned long)lo[0] : 0ul, n ? (unsigned long)hi[n - 1] : 0ul, (unsigned long)left_out); }
+    }
     return n;
 }
 

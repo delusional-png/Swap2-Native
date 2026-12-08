@@ -3335,6 +3335,51 @@ uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
     pthread_mutex_unlock(&g_vp_mu);
     return run;
 }
+// Contiguous mapped runs of all sparse virtual pools (vka_mem.c vka_mem_chunks): walks g_vp[0..g_nvp-1] under g_vp_mu, skipping NULL 2 MiB leaves, and coalesces pages
+// contiguous in both virtual offset and physical host pointer into (vlo, vhi, phys) runs up to max
+int nvn_sparse_chunks(uint64_t *vlo, uint64_t *vhi, uint64_t *phys, int max) {
+    if (max <= 0 || !vlo || !vhi || !phys) return 0;
+    int n = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp && n < max; k++) {
+        const struct vpool *v = g_vp[k];
+        uint64_t vbase = (uint64_t)(uintptr_t)v->base;
+        uint64_t limit = v->size < v->len ? v->size : v->len;
+        uint64_t r_vlo = 0, r_vhi = 0, r_phys = 0;
+        uint64_t nleaf = (limit + (2ull << 20) - 1) >> 21;
+        for (uint64_t li = 0; li < nleaf && n < max; li++) {
+            const vpte *leaf = v->pt[li];
+            if (!leaf) {
+                if (r_vhi > r_vlo) { vlo[n] = r_vlo; vhi[n] = r_vhi; phys[n] = r_phys; n++; r_vlo = r_vhi = r_phys = 0; }
+                continue;
+            }
+            uint64_t lbase = li << 21;
+            for (uint64_t pi = 0; pi < VPT_LEAF && lbase + (pi << 12) < limit && n < max; pi++) {
+                const vpte *e = &leaf[pi];
+                if (!e->phys) {
+                    if (r_vhi > r_vlo) { vlo[n] = r_vlo; vhi[n] = r_vhi; phys[n] = r_phys; n++; r_vlo = r_vhi = r_phys = 0; }
+                    continue;
+                }
+                uint64_t off = lbase + (pi << 12);
+                uint64_t step = limit - off < 0x1000 ? limit - off : 0x1000;
+                uint64_t va = vbase + off;
+                uint64_t pa = (uint64_t)(uintptr_t)e->phys;
+                if (r_vhi > r_vlo && va == r_vhi && pa == r_phys + (r_vhi - r_vlo)) {
+                    r_vhi += step;
+                } else {
+                    if (r_vhi > r_vlo) {
+                        vlo[n] = r_vlo; vhi[n] = r_vhi; phys[n] = r_phys; n++;
+                        if (n >= max) { r_vlo = r_vhi = r_phys = 0; break; }
+                    }
+                    r_vlo = va; r_vhi = va + step; r_phys = pa;
+                }
+            }
+        }
+        if (r_vhi > r_vlo && n < max) { vlo[n] = r_vlo; vhi[n] = r_vhi; phys[n] = r_phys; n++; }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return n;
+}
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
     if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }
