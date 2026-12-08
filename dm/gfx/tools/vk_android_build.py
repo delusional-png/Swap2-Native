@@ -898,6 +898,15 @@ ORDER = [k for k in keys if STAGE_OF[k] != 'vs'] + [k for k in keys if STAGE_OF[
 RAW = zstd is None or os.environ.get('DMSH_VK_RAW') == '1'
 RES = os.environ.get('DMSH_VK_RESULTS') or os.path.join(out, 'results'); os.makedirs(RES, exist_ok=True)
 RESULT_MAGIC = b'DMVKRES1'
+_shard_env = os.environ.get('DMSH_VK_SHARD', '').strip()
+if _shard_env:
+    _si, _st = _shard_env.split('/', 1)
+    SHARD_IDX, SHARD_TOTAL = int(_si), int(_st)
+    if not (0 <= SHARD_IDX < SHARD_TOTAL): sys.exit(f'[RED] bad DMSH_VK_SHARD: {_shard_env}')
+    SHARD_PHASE = os.environ.get('DMSH_VK_PHASE', '').strip()
+    if SHARD_PHASE not in ('nonvs', 'vs'): sys.exit(f'[RED] bad DMSH_VK_PHASE: {SHARD_PHASE}')
+else:
+    SHARD_IDX = SHARD_TOTAL = SHARD_PHASE = None
 
 
 def result_path(key): return os.path.join(RES, key + '.r')
@@ -1000,10 +1009,11 @@ def older_libraries():
     return sorted(libs, key=lambda L: -os.stat(L.path).st_mtime)
 
 
-for _n in os.listdir(RES):   # what a killed build left: unfinished result files
-    if _n.endswith('.tmp'): os.unlink(os.path.join(RES, _n))
+if SHARD_TOTAL is None:
+    for _n in os.listdir(RES):   # what a killed build left: unfinished result files
+        if _n.endswith('.tmp'): os.unlink(os.path.join(RES, _n))
 heads = {k: h for k in keys if (h := result_head(result_path(k)))}
-MANIFEST, _why = (None, 'a key list') if want else (None, 'DMSH_VK_RAW') if RAW else load_manifest()
+MANIFEST, _why = (None, 'shard') if SHARD_TOTAL is not None else (None, 'a key list') if want else (None, 'DMSH_VK_RAW') if RAW else load_manifest()
 REUSED = {k for k, h in heads.items() if h.get('reused')}
 if MANIFEST:
     _cand = [k for k in keys if k not in heads and MANIFEST['hashes'].get(k, '-') != '-']
@@ -1034,8 +1044,14 @@ if MANIFEST:
     else: print(f'delta: {len(REUSED)} of {len(keys)} shaders kept (' + (', '.join(f'from v-{v}: {n}' for v, n in _from.most_common()) or 'by an earlier run of this build')
                 + f'); {len(keys) - len(REUSED)} to translate, {sum(1 for k in keys if k not in heads)} of them left', flush=True)
 else: print(f'delta: none ({_why}): a full build', flush=True)
-todo = [k for k in ORDER if k not in heads]
-TOTAL[0] = len(keys) - len(REUSED); DONE[0] = TOTAL[0] - len(todo)
+if SHARD_TOTAL is not None:
+    phase_order = [k for k in ORDER if (STAGE_OF[k] == 'vs') == (SHARD_PHASE == 'vs')]
+    shard_keys = phase_order[SHARD_IDX::SHARD_TOTAL]
+    todo = [k for k in shard_keys if k not in heads]
+    TOTAL[0] = len(shard_keys); DONE[0] = len(shard_keys) - len(todo)
+else:
+    todo = [k for k in ORDER if k not in heads]
+    TOTAL[0] = len(keys) - len(REUSED); DONE[0] = TOTAL[0] - len(todo)
 print(f'translating {len(todo)} shaders of {len(keys)} ({len(keys) - len(todo)} already in {RES}' + (f', {len(REUSED)} of them kept from an older library' if REUSED else '')
       + f'; {NJ} at a time, {BATCH} a translator call)', flush=True)
 progress('translate')
@@ -1121,7 +1137,7 @@ def run_batch(batch):
 
 
 try:   # the package descriptors are closed however the translation ends (the phone runs this in a long-lived interpreter)
-    for _phase in ([k for k in todo if STAGE_OF[k] != 'vs'], [k for k in todo if STAGE_OF[k] == 'vs']):
+    for _phase in ([todo] if SHARD_TOTAL is not None else ([k for k in todo if STAGE_OF[k] != 'vs'], [k for k in todo if STAGE_OF[k] == 'vs'])):
         if _phase and STAGE_OF[_phase[0]] == 'vs':   # the pixel shaders' inputs, from their results (this run's and earlier runs')
             _need = set().union(*[PAIRS.get(k, ()) for k in _phase])
             for k in keys:
@@ -1139,6 +1155,7 @@ finally:
     for _fd, _ in packs.values(): os.close(_fd)
     packs.clear()
 shutil.rmtree(w, ignore_errors=True)
+if SHARD_TOTAL is not None: sys.exit(0)
 progress('library')
 _missing = [k for k in ORDER if not os.path.exists(result_path(k))]
 if _missing: sys.exit(f'[RED] {len(_missing)} shaders have no result (the translator wrote neither a module nor a reason for them, from {_missing[0]}): run again')

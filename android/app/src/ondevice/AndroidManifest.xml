@@ -34,5 +34,30 @@
             android:name=".NupCheckService"
             android:exported="false"
             android:process=":pack" />
+        <!-- Parallel Step 4 shader translation workers (XlateWorkerService): 6 isolated processes to bypass Python's GIL -->
+        <service
+            android:name=".XlateWorkerService$W0"
+            android:exported="false"
+            android:process=":xlate0" />
+        <service
+            android:name=".XlateWorkerService$W1"
+            android:exported="false"
+            android:process=":xlate1" />
+        <service
+            android:name=".XlateWorkerService$W2"
+            android:exported="false"
+            android:process=":xlate2" />
+        <service
+            android:name=".XlateWorkerService$W3"
+            android:exported="false"
+            android:process=":xlate3" />
+        <service
+            android:name=".XlateWorkerService$W4"
+            android:exported="false"
+            android:process=":xlate4" />
+        <service
+            android:name=".XlateWorkerService$W5"
+            android:exported="false"
+            android:process=":xlate5" />
     </application>
 </manifest>

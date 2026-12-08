@@ -7,13 +7,16 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.pm.ServiceInfo;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
@@ -29,12 +32,16 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -67,6 +74,8 @@ public final class PackService extends Service {
     private static final Pattern PROGRESS = Pattern.compile("^progress:? (\\d+)(?: |/)(\\d+)(?: (\\S+))?");
 
     private final List<Messenger> clients = new CopyOnWriteArrayList<>();
+    private final List<Messenger> activeShards = new ArrayList<>();
+    private Runnable onShardCancel;
     private final Messenger messenger = new Messenger(new Handler(Looper.getMainLooper(), this::handle));
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object lock = new Object();
@@ -216,6 +225,7 @@ public final class PackService extends Service {
     private void requestStop(String reason) {
         stopReason = reason;
         engine.interrupt();
+        cancelShards();
         synchronized (lock) { lock.notifyAll(); }
         Thread w = worker;
         // a tool that does not stop within 20 s goes with the process: every step is restartable, and the job says paused
@@ -252,7 +262,10 @@ public final class PackService extends Service {
         autoReason = r;
         if (r != null && was == null) {
             Log.i(TAG, "pausing: " + r + " (battery " + batteryPct + " %" + (charging ? ", charging" : "") + ", thermal " + thermal + ")");
-            if (inTool) engine.interrupt();
+            if (inTool) {
+                engine.interrupt();
+                cancelShards();
+            }
         }
         if (r == null && was != null) {
             Log.i(TAG, "going on: battery " + batteryPct + " %" + (charging ? ", charging" : "") + ", thermal " + thermal);
@@ -520,6 +533,321 @@ public final class PackService extends Service {
         return 1;
     }
 
+    /** Parallel worker processes during Step 4: scaled to device RAM and CPU cores */
+    private int shardCount() {
+        long totalMem = totalMemoryBytes();
+        int cpus = Runtime.getRuntime().availableProcessors();
+        if (totalMem >= (10L << 30) && cpus >= 8) return 6;
+        if (totalMem >= (6L << 30) && cpus >= 6) return 4;
+        return 1;
+    }
+
+    private static final Class<?>[] WORKER_SERVICES = {
+        XlateWorkerService.W0.class, XlateWorkerService.W1.class, XlateWorkerService.W2.class,
+        XlateWorkerService.W3.class, XlateWorkerService.W4.class, XlateWorkerService.W5.class
+    };
+
+    private void cancelShards() {
+        List<Messenger> copy;
+        Runnable r;
+        synchronized (activeShards) {
+            copy = new ArrayList<>(activeShards);
+            r = onShardCancel;
+        }
+        for (Messenger m : copy) {
+            try {
+                m.send(Message.obtain(null, XlateWorkerService.MSG_INTERRUPT));
+            } catch (RemoteException ignored) {}
+        }
+        if (r != null) r.run();
+    }
+
+    private static final class PhaseResult {
+        final int exitCode;
+        final long phaseTotal;
+        PhaseResult(int exitCode, long phaseTotal) { this.exitCode = exitCode; this.phaseTotal = phaseTotal; }
+    }
+
+    private static void appendLogLine(File log, String line) {
+        try {
+            Files.write(log.toPath(), line.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            Log.w(TAG, "log write " + log + ": " + e);
+        }
+    }
+
+    private static String lastRedLine(File workerLog) {
+        if (workerLog == null || !workerLog.isFile()) return null;
+        String last = null;
+        try (java.io.BufferedReader reader = Files.newBufferedReader(workerLog.toPath(), StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("== ")) last = null;
+                else if (line.startsWith("[RED] ")) last = line.substring(6);
+            }
+        } catch (IOException ignored) {}
+        return last;
+    }
+
+    private PhaseResult runShaderPhase(String phase, int nShards, String[] argv, File logs, File mainLog,
+            File[] shardWorks, Bundle baseEnv, long phaseBase, long knownGrand, long[] lastWrittenDone) {
+        final Object phaseLock = new Object();
+        final Object logLock = new Object();
+        final CountDownLatch doneLatch = new CountDownLatch(nShards);
+        final long[] workerDone = new long[nShards];
+        final long[] workerTotal = new long[nShards];
+        Arrays.fill(workerTotal, -1L);
+        final boolean[] started = new boolean[nShards];
+        final boolean[] finished = new boolean[nShards];
+        final int[] exitCodes = new int[nShards];
+        final boolean[] bindCalled = new boolean[nShards];
+        final ServiceConnection[] conns = new ServiceConnection[nShards];
+        final File[] workerLogs = new File[nShards];
+        final boolean[] failedOrCancelled = { false };
+        final int[] firstExitCode = { 0 };
+        final String[] firstRed = { null };
+
+        HandlerThread replyThread = new HandlerThread("nxpack-shards-" + phase);
+        replyThread.start();
+        Messenger[] replyMessengers = new Messenger[nShards];
+        String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date());
+        for (int w = 0; w < nShards; w++) {
+            final int idx = w;
+            workerLogs[w] = new File(logs, "shaders_w" + w + ".log");
+            appendLogLine(workerLogs[w], "== " + ts + " shard " + w + "/" + nShards + " (" + phase + ")\n");
+            replyMessengers[w] = new Messenger(new Handler(replyThread.getLooper(), msg -> {
+                switch (msg.what) {
+                    case XlateWorkerService.MSG_PROGRESS: {
+                        long displayDone, displayTotal;
+                        synchronized (phaseLock) {
+                            workerDone[idx] = msg.arg1;
+                            workerTotal[idx] = msg.arg2;
+                            long sumDone = 0, sumTotal = 0;
+                            boolean allKnown = true;
+                            for (int k = 0; k < nShards; k++) {
+                                sumDone += workerDone[k];
+                                if (workerTotal[k] >= 0) sumTotal += workerTotal[k];
+                                else allKnown = false;
+                            }
+                            displayDone = phaseBase + sumDone;
+                            if (displayDone < lastWrittenDone[0]) displayDone = lastWrittenDone[0];
+                            lastWrittenDone[0] = displayDone;
+                            displayTotal = (phase.equals("vs") && allKnown) ? (phaseBase + sumTotal) : Math.max(knownGrand, phaseBase + sumTotal);
+                        }
+                        synchronized (logLock) {
+                            appendLogLine(mainLog, "progress " + displayDone + " " + displayTotal + " translate\n");
+                        }
+                        return true;
+                    }
+                    case XlateWorkerService.MSG_DONE: {
+                        int rc = msg.arg1;
+                        boolean triggerCancel = false;
+                        synchronized (phaseLock) {
+                            if (!finished[idx]) {
+                                finished[idx] = true;
+                                exitCodes[idx] = rc;
+                                boolean interrupted = (rc == PackEngine.INTERRUPTED) || autoReason != null || stopReason != null || failedOrCancelled[0];
+                                if (rc != 0 && !interrupted && firstExitCode[0] == 0) {
+                                    firstExitCode[0] = rc;
+                                    String red = lastRedLine(workerLogs[idx]);
+                                    firstRed[0] = red != null ? red : ("shader worker " + idx + " exited with code " + rc);
+                                    failedOrCancelled[0] = true;
+                                    triggerCancel = true;
+                                }
+                                doneLatch.countDown();
+                            }
+                        }
+                        if (triggerCancel) cancelShards();
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+            }));
+        }
+
+        synchronized (activeShards) {
+            onShardCancel = () -> {
+                synchronized (phaseLock) {
+                    failedOrCancelled[0] = true;
+                    for (int k = 0; k < nShards; k++) {
+                        if (!started[k] && !finished[k]) {
+                            finished[k] = true;
+                            exitCodes[k] = PackEngine.INTERRUPTED;
+                            doneLatch.countDown();
+                        }
+                    }
+                }
+            };
+        }
+
+        try {
+            for (int w = 0; w < nShards; w++) {
+                final int idx = w;
+                conns[w] = new ServiceConnection() {
+                    @Override public void onServiceConnected(ComponentName name, IBinder service) {
+                        Messenger workerM = new Messenger(service);
+                        Bundle envCopy = new Bundle(baseEnv);
+                        envCopy.putString("J", "1");
+                        envCopy.putString("DMSH_VK_XLATE_J", "1");
+                        envCopy.putString("DMSH_VK_BATCH", "8");
+                        envCopy.putString("DMSH_VK_ZSTD_LEVEL", "4");
+                        envCopy.putString("WORK", shardWorks[idx].getPath());
+                        envCopy.putString("DMSH_VK_SHARD", idx + "/" + nShards);
+                        envCopy.putString("DMSH_VK_PHASE", phase);
+                        Message runMsg = Message.obtain(null, XlateWorkerService.MSG_RUN);
+                        runMsg.replyTo = replyMessengers[idx];
+                        Bundle data = new Bundle();
+                        data.putBundle(XlateWorkerService.EXTRA_ENV, envCopy);
+                        data.putStringArray(XlateWorkerService.EXTRA_ARGV, argv);
+                        data.putString(XlateWorkerService.EXTRA_LOG, workerLogs[idx].getPath());
+                        runMsg.setData(data);
+                        boolean sendFailed = false;
+                        synchronized (activeShards) {
+                            synchronized (phaseLock) {
+                                if (failedOrCancelled[0] || autoReason != null || stopReason != null) {
+                                    if (!finished[idx]) {
+                                        finished[idx] = true;
+                                        exitCodes[idx] = PackEngine.INTERRUPTED;
+                                        doneLatch.countDown();
+                                    }
+                                    return;
+                                }
+                                started[idx] = true;
+                            }
+                            try {
+                                workerM.send(runMsg);
+                                activeShards.add(workerM);
+                            } catch (RemoteException e) {
+                                sendFailed = true;
+                            }
+                        }
+                        if (sendFailed) {
+                            boolean triggerCancel = false;
+                            synchronized (phaseLock) {
+                                if (!finished[idx]) {
+                                    finished[idx] = true;
+                                    exitCodes[idx] = 1;
+                                    if (!failedOrCancelled[0] && autoReason == null && stopReason == null && firstExitCode[0] == 0) {
+                                        firstExitCode[0] = 1;
+                                        firstRed[0] = "cannot send to shader worker " + idx;
+                                        failedOrCancelled[0] = true;
+                                        triggerCancel = true;
+                                    }
+                                    doneLatch.countDown();
+                                }
+                            }
+                            if (triggerCancel) cancelShards();
+                        }
+                    }
+
+                    @Override public void onServiceDisconnected(ComponentName name) {
+                        boolean triggerCancel = false;
+                        synchronized (phaseLock) {
+                            if (!finished[idx]) {
+                                finished[idx] = true;
+                                boolean interrupted = autoReason != null || stopReason != null || failedOrCancelled[0];
+                                exitCodes[idx] = interrupted ? PackEngine.INTERRUPTED : 1;
+                                if (!interrupted && firstExitCode[0] == 0) {
+                                    firstExitCode[0] = 1;
+                                    String red = lastRedLine(workerLogs[idx]);
+                                    firstRed[0] = red != null ? red : ("shader worker " + idx + " disconnected");
+                                    failedOrCancelled[0] = true;
+                                    triggerCancel = true;
+                                }
+                                doneLatch.countDown();
+                            }
+                        }
+                        if (triggerCancel) cancelShards();
+                    }
+                };
+                boolean ok = bindService(new Intent(this, WORKER_SERVICES[w]), conns[w], Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+                bindCalled[w] = ok;
+                if (!ok) {
+                    boolean triggerCancel = false;
+                    synchronized (phaseLock) {
+                        if (!finished[w]) {
+                            finished[w] = true;
+                            exitCodes[w] = 1;
+                            if (!failedOrCancelled[0] && autoReason == null && stopReason == null && firstExitCode[0] == 0) {
+                                firstExitCode[0] = 1;
+                                firstRed[0] = "cannot bind shader worker " + w;
+                                failedOrCancelled[0] = true;
+                                triggerCancel = true;
+                            }
+                            doneLatch.countDown();
+                        }
+                    }
+                    if (triggerCancel) cancelShards();
+                }
+            }
+            doneLatch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            cancelShards();
+            return new PhaseResult(PackEngine.INTERRUPTED, 0);
+        } finally {
+            synchronized (activeShards) {
+                onShardCancel = null;
+                activeShards.clear();
+            }
+            for (int w = 0; w < nShards; w++) {
+                if (bindCalled[w]) {
+                    try { unbindService(conns[w]); } catch (IllegalArgumentException ignored) {}
+                }
+            }
+            replyThread.quitSafely();
+        }
+
+        if (firstExitCode[0] != 0) {
+            if (firstRed[0] != null) {
+                synchronized (logLock) {
+                    appendLogLine(mainLog, "[RED] " + firstRed[0] + "\n");
+                }
+            }
+            return new PhaseResult(firstExitCode[0], 0);
+        }
+        if (autoReason != null || stopReason != null) return new PhaseResult(PackEngine.INTERRUPTED, 0);
+        long phaseTotal = 0;
+        synchronized (phaseLock) {
+            for (int k = 0; k < nShards; k++) {
+                if (exitCodes[k] != 0) return new PhaseResult(exitCodes[k], 0);
+                if (workerTotal[k] > 0) phaseTotal += workerTotal[k];
+            }
+        }
+        return new PhaseResult(0, phaseTotal);
+    }
+
+    private int runShardedShaders(Job j, int i, String[] argv, File logs, File mainLog, File xlate, File vkWork) throws IOException {
+        PackNative.repo();
+        File[] stale = xlate.listFiles((dir, name) -> name.endsWith(".tmp"));
+        if (stale != null) for (File f : stale) f.delete();
+        int nShards = shardCount();
+        File[] shardWorks = new File[nShards];
+        for (int w = 0; w < nShards; w++) {
+            shardWorks[w] = new File(vkWork, "w" + w);
+            if (!shardWorks[w].mkdirs() && !shardWorks[w].isDirectory()) throw new IOException("cannot make " + shardWorks[w]);
+        }
+        Bundle baseEnv = new Bundle();
+        synchronized (PackEngine.ENV) {
+            for (Map.Entry<String, String> e : PackEngine.ENV.entrySet()) baseEnv.putString(e.getKey(), e.getValue());
+        }
+        long knownGrand = j.stepTotal(i) > 0 ? j.stepTotal(i) : j.shadersTotal();
+        long[] lastWrittenDone = { 0 };
+        appendLogLine(mainLog, "[pack] sharded shader build: " + nShards + " workers (phase 1: nonvs)\n");
+        PhaseResult p1 = runShaderPhase("nonvs", nShards, argv, logs, mainLog, shardWorks, baseEnv, 0L, knownGrand, lastWrittenDone);
+        if (p1.exitCode != 0) return p1.exitCode;
+        if (autoReason != null || stopReason != null) return PackEngine.INTERRUPTED;
+        appendLogLine(mainLog, "[pack] sharded shader build: phase 2 (vs), nonvs=" + p1.phaseTotal + "\n");
+        PhaseResult p2 = runShaderPhase("vs", nShards, argv, logs, mainLog, shardWorks, baseEnv, p1.phaseTotal, knownGrand, lastWrittenDone);
+        if (p2.exitCode != 0) return p2.exitCode;
+        if (autoReason != null || stopReason != null) return PackEngine.INTERRUPTED;
+        PackEngine.setenv("DMSH_VK_SHARD", "");
+        PackEngine.setenv("DMSH_VK_PHASE", "");
+        appendLogLine(mainLog, "[pack] sharded shader build: phase 3 (pack library)\n");
+        return engine.run("dm/gfx/tools/vk_android_build.py", argv, mainLog.getPath());
+    }
+
     /** Runs step i; null when it is done, else why it failed */
     private String step(Job j, int i) throws IOException {
         String s = Job.STEPS[i];
@@ -685,7 +1013,11 @@ public final class PackService extends Service {
         inTool = true;
         try {
             if (autoReason != null || stopReason != null) return "interrupted";
-            code = engine.run(tool, argv, log.getPath());
+            if (s.equals("shaders") && !engine.simulated() && shardCount() > 1) {
+                code = runShardedShaders(j, i, argv, logs, log, xlate, vkWork);
+            } else {
+                code = engine.run(tool, argv, log.getPath());
+            }
         } finally {
             inTool = false;
             tail.finish();
