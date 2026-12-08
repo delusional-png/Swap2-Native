@@ -779,6 +779,43 @@ HLE_FORCE("_ZN2nn3hid13GetNpadIdTypeEPjNS0_12NmouseHandleE", "mouse's controller
 // The system setting for the mouse pointer's speed (System Settings, Mouse): the default, 1. The SDK's own connects to the hid service, which the host does not serve: Nintendo
 // Switch 2 Welcome Tour aborted on it (Result 0xe15, sdk+0x65cfdc in v262144) right after its graphics came up
 HLE_FORCE("_ZN2nn3hid25GetMousePointerSpeedScaleEv", "mouse pointer speed setting: the default, 1.0", float, h_hid_MouseSpeed, void) { return 1.0f; }
+static _Atomic uint32_t g_home_protect;
+HLE_FORCE("_ZN2nn3hid41EnableUnintendedHomeButtonInputProtectionERKjb", "Home button protection: recorded and logged, the host handles Home itself", void, h_hid_HomeProtect, const uint32_t *id, bool on) {
+    uint32_t b = id ? id_bit(*id) : 0;
+    if (on) atomic_fetch_or(&g_home_protect, b);
+    else atomic_fetch_and(&g_home_protect, ~b);
+    LOG("hid: home button protection %s for npad %#x", on ? "on" : "off", id ? *id : 0);
+}
+HLE_FORCE("_ZN2nn3hid44IsUnintendedHomeButtonInputProtectionEnabledERKj", "Home button protection: what the game set (off by default)", bool, h_hid_HomeProtectOn, const uint32_t *id) {
+    return id ? (atomic_load(&g_home_protect) & id_bit(*id)) != 0 : false;
+}
+static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_imu_on;
+HLE_FORCE("_ZN2nn3hid13EnableNpadImuEPvm", "npad IMU on with the game's buffer; no hid service writes it", Result, h_hid_ImuEnable, void *buf, uint64_t size) {
+    (void)buf; (void)size;
+    pthread_mutex_lock(&g_imu_lock);
+    if (g_imu_on) { pthread_mutex_unlock(&g_imu_lock); return 0x2908cau; }
+    g_imu_on = 1;
+    pthread_mutex_unlock(&g_imu_lock);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn3hid14DisableNpadImuEv", "npad IMU off", Result, h_hid_ImuDisable, void) {
+    pthread_mutex_lock(&g_imu_lock);
+    g_imu_on = 0;
+    pthread_mutex_unlock(&g_imu_lock);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn3hid16IsNpadImuEnabledEv", "npad IMU state as the host keeps it", int, h_hid_ImuIs, void) {
+    pthread_mutex_lock(&g_imu_lock);
+    int on = g_imu_on;
+    pthread_mutex_unlock(&g_imu_lock);
+    return on;
+}
+HLE_FORCE("_ZN2nn3hid17GetNpadImuSamplesEPNS0_13NpadImuSampleEiNS0_13NpadImuHandleE", "npad IMU samples: none", int, h_hid_ImuSamples, void *out, int n, uint32_t h) { (void)out; (void)n; (void)h; return 0; }
+HLE_FORCE("_ZN2nn3hid20FinalizeSensorFusionEv", "end of sensor fusion: nothing to disable", void, h_hid_FusionFin, void) {}
+HLE_FORCE("_ZN2nn3hid27BeginForcedVibrationSessionEv", "forced vibration session: no-op", void, h_hid_VibForceBegin, void) {}
+HLE_FORCE("_ZN2nn3hid25EndForcedVibrationSessionEv", "forced vibration session ends: no-op", void, h_hid_VibForceEnd, void) {}
+HLE_FORCE("_ZN2nn3hid24ShowControllerStrapGuideERKNS0_13StrapGuideArgE", "strap guide applet with arg; not shown by the host", Result, h_hid_StrapArg, const void *arg) { (void)arg; return RES_OK; }
 HLE_FORCE("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE", "six-axis sensor states: every requested entry, newest first",
           int, h_hid_SixStates, SixAxisState *out, int n, const uint32_t *h) { return six_states(out, n, *h); }
 // Vibration handles: byte 0 = SDK style index (FullKey 3, Handheld 4, JoyDual 5, JoyLeft 6, JoyRight 7: 3 + the style's bit number), byte 1 = npad id, byte 2 = device
@@ -853,6 +890,8 @@ HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleE
 // Mouse / keyboard: not connected
 HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse; not provided by the host", void, h_hid_InitMouse, void) {}
 HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: 0 entries", int, h_hid_MouseStates, void *out, int n) { (void)out; (void)n; return 0; }
+HLE_FORCE("_ZN2nn3hid15InitializeMouseERKNS0_11MouseHandleE", "mouse initialization by handle", void, h_hid_InitMouseHandle, const uint32_t *handle) { (void)handle; h_hid_InitMouse(); }
+HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEiRKNS0_11MouseHandleE", "mouse states by handle", int, h_hid_MouseStatesHandle, void *out, int n, const uint32_t *handle) { (void)handle; return h_hid_MouseStates(out, n); }
 // Single state (13 Sentinels calls it every frame; without the hook the sdk aborts on its uninitialized mouse resource): MouseState is 0x28 bytes {sampling number i64, x, y, dx, dy, wheel dx, dy, buttons, attributes}; attributes 0 = not connected
 HLE_FORCE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", "mouse state: not connected (MouseState 0x28 bytes zeroed)", void, h_hid_MouseState, void *s) {
     memset(s, 0, 0x28); ((int64_t *)s)[0] = atomic_fetch_add(&g_sampling, 1) + 1;
@@ -930,6 +969,7 @@ TOUCH(1) TOUCH(2) TOUCH(3) TOUCH(4) TOUCH(5) TOUCH(6) TOUCH(7) TOUCH(8) TOUCH(9)
 // Gestures: recognized from the same touch points (hle_touch.c gesture_fill), so only in handheld mode too
 int gesture_fill(void *out, int n, uint64_t now_ns);
 HLE_FORCE("_ZN2nn3hid17InitializeGestureEv", "connect to the hid gesture recognizer; the host recognizes gestures from the touch points", void, h_hid_InitGesture, void) {}
+HLE_FORCE("_ZN2nn3hid17InitializeGestureEii", "connect to the hid gesture recognizer (two-argument version); the host recognizes gestures from the touch points", void, h_hid_InitGesture2, int a, int b) { (void)a; (void)b; }
 HLE_FORCE("_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi", "gesture states, newest first (handheld mode: recognized from the touch points; console mode: none)", int, h_hid_Gestures, void *out, int n) {
     keys_sync();
     return dm_opmode() == 0 ? gesture_fill(out, n, now_ns()) : 0;
