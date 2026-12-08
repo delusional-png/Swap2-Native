@@ -18,7 +18,7 @@
     <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
     <InvariantGlobalization>true</InvariantGlobalization>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
-    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <!-- CS0436: Sha256.cs's System.Security.Cryptography.SHA256 replaces the framework's on purpose -->
     <NoWarn>$(NoWarn);CS0436</NoWarn>
     <!-- A call that needs reflection (RequiresUnreferencedCode / RequiresDynamicCode) works under the JIT and throws here: an error, not a warning (dmsh_xlate.csproj does the same) -->

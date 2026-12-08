@@ -1,5 +1,6 @@
 package dev.nxnative.android;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -495,6 +496,21 @@ public final class PackService extends Service {
         }
     }
 
+    /** Concurrent dmsh_xlate_main calls during Step 4: scaled to device RAM and CPU cores */
+    private int xlateWorkers() {
+        ActivityManager am = getSystemService(ActivityManager.class);
+        long totalMem = 0;
+        if (am != null) {
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            totalMem = mi.totalMem;
+        }
+        int cpus = Runtime.getRuntime().availableProcessors();
+        if (totalMem >= (10L << 30) && cpus >= 8) return 3;
+        if (totalMem >= (6L << 30) && cpus >= 6) return 2;
+        return 1;
+    }
+
     /** Runs step i; null when it is done, else why it failed */
     private String step(Job j, int i) throws IOException {
         String s = Job.STEPS[i];
@@ -635,7 +651,18 @@ public final class PackService extends Service {
         PackEngine.setenv("XLATE", "libdmsh_xlate.so");
         PackEngine.setenv("SPIRV_VAL", "libSPIRV-Tools-shared.so");
         PackEngine.setenv("DMSH_VK_REQUIRE_ALL", "1");   // a library without every shader is a failed step, never a finished one
-        PackEngine.setenv("DMSH_VK_XLATE_J", "1");       // one translator call at a time (one thread was faster on the phone); the env file below can change it
+        File vkWork = new File(getCacheDir(), "vk_work");
+        if (s.equals("shaders")) {
+            // Keep translator scratch files (.bin, job_*.json, log_*.txt, .spv, .res.json) on fast internal storage instead of slow FUSE
+            Job.deleteTree(vkWork);
+            if (!vkWork.mkdirs() && !vkWork.isDirectory()) throw new IOException("cannot make " + vkWork);
+            PackEngine.setenv("WORK", vkWork.getPath());
+            PackEngine.setenv("DMSH_VK_BATCH", "16");
+            PackEngine.setenv("DMSH_VK_XLATE_J", String.valueOf(xlateWorkers()));
+        } else {
+            PackEngine.setenv("WORK", "");
+            PackEngine.setenv("DMSH_VK_XLATE_J", "1");
+        }
         // Tests: ondevice/env.txt, KEY=VALUE lines, overrides any of the above for the tools (e.g. DMSH_VK_XLATE_J=6 to compare the translator's threads)
         applyEnvFile(j, log);
         // the split resumed from kept scan results runs faster than a whole one: only a whole split teaches the phone's split rate
@@ -651,6 +678,7 @@ public final class PackService extends Service {
         } finally {
             inTool = false;
             tail.finish();
+            if (s.equals("shaders")) Job.deleteTree(vkWork);
         }
         Log.i(TAG, s + ": exit " + code);
         tail.learn(code == 0 ? (SystemClock.elapsedRealtime() - t0) / 1000.0 : -1);
