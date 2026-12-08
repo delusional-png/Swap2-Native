@@ -337,6 +337,7 @@ if len(argv) < 4 or argv[0] != '--target' or argv[1] not in ('vulkan', 'android'
 dm_dir, cache_root, want = argv[2], argv[3], set(argv[4:])
 
 CHAIN = dmsh_chain.version(); VKV = vk_version(); TOOLS = tools_digest()
+SAME_VKS = {TOOLS, VKV} | {d for d, v in same_rows().items() if v == VKV}
 if f'"{CHAIN}"' not in open(dmsh_chain.HEADER).read(): sys.exit(f'[RED] {dmsh_chain.HEADER} does not hold the current chain version {CHAIN}: run dmsh_chain.py --header first')
 if committed_version() != VKV or committed_version('DMSH_VK_ABI') != delta.abi_digest():
     sys.exit(f'[RED] {HEADER_VK} does not hold the current Vulkan library version {VKV} and ABI {delta.abi_digest()}: run vk_android_build.py --header and commit it')
@@ -921,7 +922,8 @@ def result_head(path):
             if len(d) != 12 or d[:8] != RESULT_MAGIC: return None
             h = json.loads(f.read(struct.unpack('<I', d[8:])[0]))
     except (OSError, ValueError): return None
-    return h if (h.get('vk') in (TOOLS, VKV) and (h.get('inputs'), h.get('raw'), h.get('val'), h.get('key')) == (INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2])) else None
+    vk_ok = h.get('vk') in SAME_VKS if h.get('st') == 'ok' else h.get('vk') == TOOLS
+    return h if (vk_ok and (h.get('inputs'), h.get('raw'), h.get('val'), h.get('key')) == (INPUTS, RAW, VAL_ID, os.path.basename(path)[:-2])) else None
 
 
 def write_result(key, st, err, r, ps_in):

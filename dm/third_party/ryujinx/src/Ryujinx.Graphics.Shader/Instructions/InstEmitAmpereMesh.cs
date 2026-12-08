@@ -48,6 +48,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TaskMemoryReadBack,
             TaskMemoryWrite,
             VertexPlanes,
+            VertexPlanesReadBack,
             PrimitiveIndices,
             PrimitiveHeader,
         }
@@ -83,7 +84,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int offset = x.Bits(40, 64);
 
             AStageWindow window = load
-                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 => AStageWindow.TaskMemoryRead, 0xb800 => AStageWindow.TaskMemoryReadBack, _ => AStageWindow.None }
+                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 => AStageWindow.TaskMemoryRead, 0xb800 => AStageWindow.TaskMemoryReadBack, 0xf800 => AStageWindow.VertexPlanesReadBack, _ => AStageWindow.None }
                 : mode switch { 0xb800 => AStageWindow.TaskMemoryWrite, 0xf800 => AStageWindow.VertexPlanes, 0x8000 => AStageWindow.PrimitiveIndices, 0x8800 => AStageWindow.PrimitiveHeader, _ => AStageWindow.None };
 
             if (window == AStageWindow.None)
@@ -97,9 +98,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             bool taskWindow = window is AStageWindow.TaskMemoryWrite or AStageWindow.TaskMemoryReadBack;
-            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
+            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.VertexPlanesReadBack or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
 
-            if ((taskWindow && !mesh.IsTask) || (meshWindow && !mesh.IsMesh))
+            if ((taskWindow && !mesh.IsTask && !(window == AStageWindow.TaskMemoryWrite && mesh.IsMesh)) || (meshWindow && !mesh.IsMesh))
             {
                 throw AFail(context, $"stage memory mode 0x{mode:x} in a {(mesh.IsTask ? "task" : "mesh")} program");
             }
@@ -155,6 +156,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     }
 
                     return;
+
+                case AStageWindow.VertexPlanesReadBack:
+                    if (x.Rd != RegisterConsts.RegisterZeroIndex)
+                    {
+                        ASet(context, x, Const(0));
+                    }
+
+                    return;
             }
 
             Operand value = x.Rb == RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
@@ -162,7 +171,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             switch (window)
             {
                 case AStageWindow.TaskMemoryWrite:
-                    context.Store(StorageKind.SharedMemory, mesh.PayloadMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                    if (mesh.IsTask)
+                    {
+                        context.Store(StorageKind.SharedMemory, mesh.PayloadMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                    }
+
                     break;
 
                 case AStageWindow.VertexPlanes:

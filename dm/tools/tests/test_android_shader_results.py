@@ -1,7 +1,9 @@
 """The Android app's Retry of the shaders step: ShaderResults.java (android/app/src/ondevice) removes the kept results of shaders that failed, so a rerun of
 vk_android_build.py translates them again instead of failing on them every time (DMSH_VK_REQUIRE_ALL). The result files here are written in the tool's own layout
 (vk_android_build.py write_result: its RESULT_MAGIC, read from the source, the JSON head's length as uint32 LE, the head, the modules). Skipped without a JDK."""
+import ast
 import json
+import os
 import re
 import shutil
 import struct
@@ -83,6 +85,46 @@ class Layout(unittest.TestCase):
         m = re.search(r"h = \{'vk': TOOLS.*?\}", tool, re.S); assert m, 'no result head in the tool'
         head = m.group(0)
         self.assertLess(head.index("'st'"), head.index("'refl'"))
+
+
+def load_result_head(tools_digest='6e4703d4faee', vkv='d1a6c041f578', inputs='0123456789ab', raw=False, val_id='v2025.1'):
+    """Load same_rows, SAME_VKS, RESULT_MAGIC, and result_head from vk_android_build.py via AST."""
+    tree = ast.parse(TOOL.read_text(encoding='utf-8'), str(TOOL))
+    keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('same_rows', 'result_head')]
+    keep += [n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ('RESULT_MAGIC', 'SAME_VKS') for t in n.targets)]
+    keep.sort(key=lambda n: n.lineno)
+    ns = {'json': json, 'os': os, 'struct': struct, 'SAME_TSV': str(REPO / 'dm/gfx/tools/vk_android_same.tsv'),
+          'TOOLS': tools_digest, 'VKV': vkv, 'INPUTS': inputs, 'RAW': raw, 'VAL_ID': val_id}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), str(TOOL), 'exec'), ns)
+    return ns
+
+
+class ResultHead(unittest.TestCase):
+    def write_head(self, d, key, vk, st, err=''):
+        h = {'vk': vk, 'inputs': '0123456789ab', 'raw': False, 'val': 'v2025.1', 'key': key, 'stage': 'ps', 'st': st, 'err': err, 'ps_inputs': None,
+             'refl': None, 'modules': []}
+        j = json.dumps(h, separators=(',', ':')).encode()
+        p = d / f'{key}.r'
+        p.write_bytes(magic() + struct.pack('<I', len(j)) + j)
+        return str(p)
+
+    def test_same_vks_keeps_ok_and_invalidates_failures(self):
+        ns = load_result_head()
+        self.assertIn('50d4da276932', ns['SAME_VKS'])
+        self.assertIn('6e4703d4faee', ns['SAME_VKS'])
+        self.assertIn('d1a6c041f578', ns['SAME_VKS'])
+        result_head = ns['result_head']
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            ok_old = self.write_head(d, '0000000000000001', '50d4da276932', 'ok')
+            fail_old = self.write_head(d, '0000000000000002', '50d4da276932', 'spirv-val failed', 'err')
+            fail_vkv = self.write_head(d, '0000000000000003', 'd1a6c041f578', 'translation failed', 'err')
+            fail_cur = self.write_head(d, '0000000000000004', '6e4703d4faee', 'translation failed', 'err')
+            self.assertIsNotNone(result_head(ok_old))
+            self.assertEqual(result_head(ok_old)['vk'], '50d4da276932')
+            self.assertIsNone(result_head(fail_old))
+            self.assertIsNone(result_head(fail_vkv))
+            self.assertIsNotNone(result_head(fail_cur))
 
 
 if __name__ == '__main__':

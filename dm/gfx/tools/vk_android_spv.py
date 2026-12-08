@@ -1,7 +1,7 @@
 """SPIR-V reading and the few rewrites the Android Vulkan library needs (vk_android_build.py): the descriptor set / binding renumbering into the Vulkan ABI
 (dm/gfx/nvn/dmsh_abi_vk.h), vertex outputs that start as (0, 0, 0, 1), the GL depth and alpha test constants, the integer-output and dual-source variants, the
 viewport mask of an emulated passthrough geometry shader, and the facts the reflection reads (resources, vertex inputs, colour outputs, capabilities). The translator's modules are taken as they come; every rewrite keeps the module valid for spirv-val --target-env vulkan1.3."""
-import collections, struct
+import collections, heapq, struct
 
 MAGIC = 0x07230203
 # opcodes
@@ -2441,7 +2441,7 @@ def fix_texel_pointer_formats(m):
         if vid in tp_vars: continue
         el, _ = m.strip_arrays(m.pointee(ptr)[1])
         if m.op(el) == OP_TYPE_IMAGE: other_imgs.add(el)
-    fixed, made = 0, set()
+    fixed, hoist = 0, set()
     for vid in sorted(tp_vars):
         ptr, sc = m.vars[vid]
         t = m.pointee(ptr)[1]
@@ -2461,22 +2461,16 @@ def fix_texel_pointer_formats(m):
         if cur not in other_imgs and existing_img is None:
             img_ins[8] = fmt; fixed += 1
         else:
-            if existing_img is not None:
-                new_img = existing_img
-            else:
-                new_img = m.add_type(OP_TYPE_IMAGE, *target_ops)
-                made.add(new_img)
+            new_img = existing_img if existing_img is not None else m.add_type(OP_TYPE_IMAGE, *target_ops)
+            hoist.add(new_img)
             cur_t = new_img
             for arr in reversed(chain):
-                prev = set(m.types)
                 cur_t = m.add_type(OP_TYPE_ARRAY, cur_t, arr[3]) if arr[0] & 0xffff == OP_TYPE_ARRAY else m.add_type(OP_TYPE_RUNTIME_ARRAY, cur_t)
-                if cur_t not in prev: made.add(cur_t)
-            prev = set(m.types)
+                hoist.add(cur_t)
             new_ptr = m.add_type(OP_TYPE_POINTER, sc, cur_t)
-            if new_ptr not in prev: made.add(new_ptr)
-            prev = set(m.types)
+            hoist.add(new_ptr)
             p_elem = m.add_type(OP_TYPE_POINTER, sc, new_img)
-            if p_elem not in prev: made.add(p_elem)
+            hoist.add(p_elem)
             for x in m.ins:
                 op = x[0] & 0xffff
                 if op == OP_VARIABLE and x[2] == vid: x[1] = new_ptr
@@ -2484,7 +2478,7 @@ def fix_texel_pointer_formats(m):
                 elif op == OP_LOAD and x[1] == cur and root_var(x[3]) == vid: x[1] = new_img
             m.vars[vid] = (new_ptr, sc)
             fixed += 1
-    if made: types_before_globals(m, made)
+    if hoist: types_before_globals(m, hoist)
     if fixed: m.index()
     return fixed
 
@@ -2787,13 +2781,75 @@ def id_operands(x):
     return x[3:]
 
 
+def _decl_deps(x):
+    """Operand IDs referenced by a SPIR-V type or constant declaration (excluding literals)."""
+    op = x[0] & 0xffff
+    if 19 <= op <= 38:
+        if op in (OP_TYPE_VECTOR, 24, OP_TYPE_IMAGE, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_RUNTIME_ARRAY):
+            return (x[2],) if len(x) > 2 else ()
+        if op == OP_TYPE_ARRAY:
+            return tuple(x[2:4])
+        if op in (OP_TYPE_STRUCT, 33):
+            return tuple(x[2:])
+        if op == OP_TYPE_POINTER:
+            return (x[3],) if len(x) > 3 else ()
+        return ()
+    if 41 <= op <= 52:
+        if op in (44, 51):
+            return (x[1], *x[3:])
+        if op == 52:
+            return (x[1], *x[4:])
+        return (x[1],)
+    return ()
+
+
 def types_before_globals(m, made):
-    """Type declarations add_type made (ids in made; it puts them before the first function) move before the first global variable, which may use them"""
+    """Type and constant declarations in m.ins[gv:fn] needed by `made` (and their transitive dependencies) move before the first global variable in topological order."""
     fn = next(k for k, x in enumerate(m.ins) if x[0] & 0xffff == OP_FUNCTION)
     gv = next((k for k in range(fn) if m.ins[k][0] & 0xffff == OP_VARIABLE), fn)
-    late = [x for x in m.ins[gv:fn] if x[0] & 0xffff in (OP_TYPE_VECTOR, OP_TYPE_IMAGE, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_POINTER) and x[1] in made]
-    for x in late: m.ins.remove(x)
-    for j, x in enumerate(late): m.ins.insert(gv + j, x)
+    if gv == fn:
+        return
+    decls = {}
+    for idx, x in enumerate(m.ins[gv:fn]):
+        op = x[0] & 0xffff
+        if 19 <= op <= 38:
+            decls[x[1]] = (idx, x)
+        elif 41 <= op <= 52:
+            decls[x[2]] = (idx, x)
+    want = set(made) & set(decls)
+    if not want:
+        return
+    queue = list(want)
+    while queue:
+        rid = queue.pop()
+        for dep in _decl_deps(decls[rid][1]):
+            if dep in decls and dep not in want:
+                want.add(dep)
+                queue.append(dep)
+    deps_of = {}
+    rdeps = {rid: [] for rid in want}
+    for rid in want:
+        ds = list(dict.fromkeys(d for d in _decl_deps(decls[rid][1]) if d in want and d != rid))
+        deps_of[rid] = len(ds)
+        for d in ds:
+            rdeps[d].append(rid)
+    heap = [(decls[rid][0], rid) for rid in want if deps_of[rid] == 0]
+    heapq.heapify(heap)
+    ordered, hoisted = [], set()
+    while heap:
+        _, rid = heapq.heappop(heap)
+        ordered.append(decls[rid][1])
+        hoisted.add(rid)
+        for dep_by in rdeps[rid]:
+            deps_of[dep_by] -= 1
+            if deps_of[dep_by] == 0:
+                heapq.heappush(heap, (decls[dep_by][0], dep_by))
+    if len(hoisted) < len(want):
+        for rid in sorted(want - hoisted, key=lambda r: decls[r][0]):
+            ordered.append(decls[rid][1])
+    hoist_idxs = {decls[rid][0] for rid in want}
+    rest = [x for idx, x in enumerate(m.ins[gv:fn]) if idx not in hoist_idxs]
+    m.ins[gv:fn] = ordered + rest
 
 
 OP_IMAGE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_QUERY_SIZE = 100, 103, 104
