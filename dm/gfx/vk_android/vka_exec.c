@@ -757,6 +757,7 @@ void vka_exec_hang_report(uint64_t fence) {
              (unsigned long long)g_hrec[i].frame, (unsigned long long)g_hrec[i].queue, (unsigned long long)g_hrec[i].draws, (unsigned long long)g_hrec[i].ops,
              (unsigned long long)g_hrec[i].skipped, g_hrec[i].t_ns / 1e6); }
     vka_qtrace_dump();   // the scheduler's and the submissions' last events (vka_worker.c, DM_VK_QS_TRACE)
+    vka_cs_ring_dump();   // the last compute dispatches, oldest first (vka_draw.c; DM_VK_SKIP_CS)
     void vka_crumbs_dump(void); vka_crumbs_dump();   // how far the GPU got (DM_VK_CRUMBS)
 }
 
@@ -1068,6 +1069,8 @@ static inline void chunk_check(void) {
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); }
 }
 static uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
+uint64_t vka_exec_sub_seq(void) { return g_cur_fence ? g_cur_fence : g_crumb_fence; }   // (vka_draw.c's compute dispatch ring)
+uint32_t vka_exec_queue_serial(void) { return S.serial; }
 // Commits without a signal (vka_qsched.h qs_commit: a part cut at a wait, or a submission replayed while a lower fence is parked): their completion effects wait here, in
 // the order they were recorded, and go with the first signal that covers their fence, so they land only after their GPU work
 typedef struct { uint64_t fence; pop *ops; int n; } carry_t;

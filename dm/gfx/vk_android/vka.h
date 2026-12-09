@@ -204,6 +204,10 @@ void vka_crumb(VkCommandBuffer cb, int kind, uint64_t key);
 void vka_crumb_pass(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t draws, uint32_t ind, uint64_t vs, uint64_t fs);   // (CR_PASS_END with the pass's draws)
 void vka_crumb_dispatch(VkCommandBuffer cb, uint64_t key, uint32_t x, uint32_t y, uint32_t z, int ind);   // (CR_DISPATCH with its grid)
 int vka_crumbs_level(void);
+// The compute dispatch ring (vka_draw.c, DM_VK_SKIP_CS): the last 64 dispatches, oldest first, for a GPU hang's [dm] [vk] hang-cs lines
+void vka_cs_ring_dump(void);
+uint64_t vka_exec_sub_seq(void);                    // vka_exec.c: the fence of the submission being replayed (or committed)
+uint32_t vka_exec_queue_serial(void);               // vka_exec.c: that submission's queue serial
 void vka_after(uint64_t fence, void (*fn)(void *), void *arg);   // deferred destruction: fn(arg) once fence is done
 
 // Host-visible scratch memory for one submission (uploads, deswizzled texels, readbacks); valid until the submission's fence

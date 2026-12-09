@@ -2459,6 +2459,42 @@ static void dispatch_off(uint64_t key) {
     vka_barrier(g_cb);
     static _Atomic int said; if (atomic_fetch_add(&said, 1) < 8) VLOG("dispatch of %016llx left out (DM_VK_DISPATCH_OFF): %d storage images cleared to zero", (unsigned long long)key, n);
 }
+// Compute dispatch ring (diagnostic, zero locks and no log on the hot path): the last 64 dispatches the replay recorded, dumped oldest first at a GPU hang (vka_exec.c
+// vka_exec_hang_report). DM_VK_SKIP_CS=<hash>[,<hash>...] (up to 32 64-bit hex shader hashes, read once): a dispatch of a listed compute program is not recorded, so a
+// shader that hangs the GPU can be isolated without a profile change (the skip is logged once per hash, never per dispatch)
+enum { CS_RING_N = 64, CS_SKIP_MAX = 32 };
+typedef struct { uint64_t sub_seq; uint32_t queue_serial; uint64_t shader_hash; uint32_t gx, gy, gz; uint8_t indirect; } vka_cs_rec;
+static vka_cs_rec g_cs_ring[CS_RING_N]; static uint32_t g_cs_head;
+static uint64_t g_skip_cs[CS_SKIP_MAX]; static int g_skip_cs_n = -1; static uint32_t g_skip_cs_said;
+static void skip_cs_read(void) {
+    if (g_skip_cs_n >= 0) return;
+    static char b[CS_SKIP_MAX * 17 + 1];
+    g_skip_cs_n = 0;
+    if (!vka_env_str("DM_VK_SKIP_CS", b, sizeof b)) return;
+    for (const char *q = b; *q && g_skip_cs_n < CS_SKIP_MAX;) { char *e; unsigned long long kv = strtoull(q, &e, 16); if (e == q) break; g_skip_cs[g_skip_cs_n++] = kv; q = *e == ',' ? e + 1 : e; }
+    if (g_skip_cs_n) VLOG("compute dispatches skipped (DM_VK_SKIP_CS): %d shaders", g_skip_cs_n);
+}
+static int skip_cs(uint64_t key) {
+    skip_cs_read();
+    for (int i = 0; i < g_skip_cs_n; i++) if (g_skip_cs[i] == key) {
+        if (!(g_skip_cs_said & (1u << i))) { g_skip_cs_said |= 1u << i; VLOG("dispatch of %016llx skipped (DM_VK_SKIP_CS)", (unsigned long long)key); }
+        return 1;
+    }
+    return 0;
+}
+static void cs_ring_put(uint64_t key, uint32_t x, uint32_t y, uint32_t z, int ind) {
+    vka_cs_rec *r = &g_cs_ring[g_cs_head++ % CS_RING_N];
+    r->sub_seq = vka_exec_sub_seq(); r->queue_serial = vka_exec_queue_serial(); r->shader_hash = key;
+    r->gx = x; r->gy = y; r->gz = z; r->indirect = ind != 0;
+}
+void vka_cs_ring_dump(void) {
+    uint32_t n = g_cs_head < CS_RING_N ? g_cs_head : CS_RING_N;
+    for (uint32_t i = 0; i < n; i++) {
+        const vka_cs_rec *r = &g_cs_ring[(g_cs_head - n + i) % CS_RING_N];
+        LOG("[vk] hang-cs #%d: sub=%llu q=%u cs=%016llx dispatch=%ux%ux%u%s", (int)i, (unsigned long long)r->sub_seq, r->queue_serial,
+            (unsigned long long)r->shader_hash, r->gx, r->gy, r->gz, r->indirect ? " indirect" : "");
+    }
+}
 void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (vka_hung()) SKIPQ();
     if (!g_cb || !draws_on() || !statics()) SKIPQ();
@@ -2492,6 +2528,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (!resolve(d->cprog, 5, &sh[5], &bad)) SKIP("dispatch skipped: no shader library");
     if (bad) SKIPQ();
     if (!sh[5]) SKIP("dispatch with no compute shader bound: skipped");
+    if (skip_cs(sh[5]->key)) { vka_barrier(g_cb); g_dispatches++; texstat_at(); return; }
     vka_layout lay; if (!vka_layout_of(sh, 1, &lay)) SKIP("dispatch skipped: no pipeline layout");
     walk_all(d, sh);   // (before the pipeline: the storage and sampled images it binds integer textures to are retyped in its module, img_retype_of)
     vka_imgrt rt; img_retype_of(sh[5], g_wk.r[5], g_wk.n[5], &rt);
@@ -2548,6 +2585,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         static _Atomic int big; if (atomic_fetch_add(&big, 1) < 16) VRED("a direct dispatch of %dx%dx%d workgroups: %016llx, frame %llu", dp->x, dp->y, dp->z, (unsigned long long)sh[5]->key, (unsigned long long)vka_frame());
     }   // DM_VK_CRUMBS=2 (vka_exec.c "GPU breadcrumbs"): the GPU got to this dispatch
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    cs_ring_put(sh[5]->key, dp->x > 0 ? (uint32_t)dp->x : 0, dp->y > 0 ? (uint32_t)dp->y : 0, dp->z > 0 ? (uint32_t)dp->z : 0, dp->ind != 0);
     if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
