@@ -521,6 +521,7 @@ static void fsum(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // (vka_spv_loop_guard), to isolate or work around infinite-loop GPU hangs on the first 3D frame. Logged for the first few patched modules
 static void loop_guard(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     int cap = VKA_ENV("DM_VK_LOOP_GUARD", 0);
+    if (stage != DMSH_VK_STAGE_CS) { int g = VKA_ENV("DM_VK_LOOP_GUARD_GFX", -1); if (g >= 0) cap = g; }
     if (cap <= 0) return;
     size_t on = 0; int ng = 0; char e[256] = "";
     uint32_t *o = vka_spv_loop_guard(*w, *nb / 4, (uint32_t)cap, &on, &ng, e, sizeof e);

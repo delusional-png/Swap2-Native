@@ -2506,9 +2506,10 @@ void vka_tex_pfb_blind(void) {
     VRED("texture pool reads: a library module's pool reads cannot be reported: every registered texture's image is made and kept again from now on (as before the feedback; "
          "memory as then). DM_VK_POOL_FB_BLIND_EAGER=0 keeps the feedback alone (a texture only that module reads through the pool then reads 0)");
 }
-void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
+static _Atomic int g_pfb_dead;
+void vka_tex_pfb_draw(void) { if(atomic_load(&g_pfb_dead))return; if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
-    if (!cb || atomic_load(&g_pfb) <= 0 || !atomic_exchange(&g_pfb_any, 0)) return;
+    if (!cb || atomic_load(&g_pfb) <= 0 || atomic_load(&g_pfb_dead) || !atomic_exchange(&g_pfb_any, 0)) return;
     pthread_mutex_lock(&g_tmu);
     uint32_t n = (uint32_t)(((uint64_t)g_ntreg + 31) / 32 * 4), k = PFB_RING; if (n > PFB_BYTES) n = PFB_BYTES;
     for (uint32_t i = 0; i < PFB_RING && k == PFB_RING; i++) if (!g_pfb_r[i].busy) k = i;
@@ -2550,9 +2551,11 @@ static void pfb_hit(int id, uint64_t frame, uint64_t fence) {
 // vka_tex_pfb_blind does: the memory of before the feedback, never less than it lit. 0: never (the feedback alone, whatever it reports). Caller holds g_tmu
 static uint64_t g_pfb_bits;   // (under g_tmu) bits seen in the readbacks, raw
 static void pfb_dead_check_locked(void) {
-    if (g_pfb_bits || !g_pfb_nrb || atomic_load_explicit(&g_pfb_blind_eager, memory_order_relaxed)) return;
-    int lim = VKA_ENV("DM_VK_POOL_FB_DEAD", 600);
-    if (lim <= 0 || g_pfb_nrb < (uint64_t)lim || atomic_exchange(&g_pfb_blind_eager, 1)) return;
+    if (g_pfb_bits || !g_pfb_nrb || atomic_load(&g_pfb_dead)) return;
+    int lim = VKA_ENV("DM_VK_POOL_FB_DEAD", 120);
+    if (lim <= 0 || g_pfb_nrb < (uint64_t)lim) return;
+    atomic_store(&g_pfb_dead, 1);
+    if (atomic_exchange(&g_pfb_blind_eager, 1)) return;
     atomic_store(&g_pfb_blind_new, 1);
     VRED("texture pool reads: %llu readbacks of submissions whose shaders read the texture pool, and not one texture ID in them: the GPU does not write the bitmap (descriptor set %d) "
          "on this driver (%s, driver version %#x): every registered texture's image is made and kept again from now on (as before the feedback; memory as then). "
