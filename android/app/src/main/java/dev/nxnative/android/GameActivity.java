@@ -830,7 +830,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return out;
     }
 
-    private static final long MIRROR_INTERVAL_MS = 15_000;
+    private static final long MIRROR_INTERVAL_MS = 5_000;
     private final Runnable mirrorTick = new Runnable() {
         @Override public void run() {
             if (log != null && !stopped) LogMirror.syncAsync(GameActivity.this, log);

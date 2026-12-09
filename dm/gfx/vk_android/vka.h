@@ -182,7 +182,8 @@ int vka_worker_on(void);                              // DM_VK_WORKER (default 1
 uint64_t vka_present_reserve(void);
 void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int crop[4]);
 uint64_t vka_present_inline(const tex_t *t, double period_s, const int crop[4]);
-uint64_t vka_hang_ns(void);                         // how long a fence may make no progress before it is a hang (DM_VK_HANG_S, default 6 s)
+uint64_t vka_hang_ns(void);                         // how long a fence may make no progress before it is a hang (DM_VK_HANG_S, default 6 s; extended while shader compiles run)
+int vka_wait_slot_fence(VkFence vf);                // waits for a command buffer slot's fence (1 = signaled, 0 = hung/lost: never reuse slot)
 int vka_hung(void);
 void vka_device_lost(const char *what);
 int vka_queue_idle(void);                           // vkQueueWaitIdle bounded by the hang time (0 = not idle: hung or timed out)                                 // 1 = a GPU hang was declared (vka_dev.c): nothing more is submitted, waits return at once
@@ -288,6 +289,7 @@ void vka_imem_zowned(void);   // a zero-shared image got memory of its own (vka_
 int vka_imem_adopt_zero(vka_imem *m);
 uint64_t vka_tex_retired_bytes(void);
 void vka_pso_work_stats(int *active, int *queued);
+void vka_pso_compile_state(int *active, uint64_t *last_ns);
 void vka_imem_free(vka_imem *m);   // after vkDestroyImage, once the GPU is done with the image
 void vka_imem_stats(char *b, size_t n);
 uint64_t vka_imem_allocations(void);   // VkDeviceMemory objects the images hold (blocks + dedicated)
@@ -541,6 +543,7 @@ typedef struct {
     p_depth_bounds dbnd;               // SetDepthBounds as the game passed it (resolved at the draw: nvn_dbnd.h)
     float blend_color[4], alpha_ref;
     p_prim_restart restart; int rast_discard, tf_on;
+    uint64_t drv_gen[VKA_NSTAGE][3];   // monotonic generation per stage & bank (0=c0, 1=c2, 2=push) for drv_seg fast-path
     int inited;
 } vka_dstate;
 void vka_dstate_reset(vka_dstate *d);

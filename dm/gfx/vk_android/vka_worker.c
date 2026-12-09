@@ -59,14 +59,35 @@ int vka_worker_on(void) {
 #include <dirent.h>
 #include <errno.h>
 #include "vka_aff.h"
-static int aff_set(pid_t tid, unsigned mask) {
+static int aff_try(pid_t tid, unsigned mask, int *err_out) {
     cpu_set_t cs; CPU_ZERO(&cs); for (int c = 0; c < 32; c++) if (mask >> c & 1) CPU_SET(c, &cs);
-    if (sched_setaffinity(tid, sizeof cs, &cs)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("sched_setaffinity(%d, %#x): errno %d", (int)tid, mask, errno); return -1; }
+    if (sched_setaffinity(tid, sizeof cs, &cs)) { if (err_out) *err_out = errno; return -1; }
     return 0;
+}
+static int aff_set(pid_t tid, unsigned mask) {
+    int err = 0;
+    if (aff_try(tid, mask, &err)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("sched_setaffinity(%d, %#x): errno %d", (int)tid, mask, err); return -1; }
+    return 0;
+}
+// Pin vk-replay with fallback from exclusive prime (e.g. 0x80) to mid|prime (fast, e.g. 0xfc) or mid (0x7c)
+// on EINVAL (cpuset/hotplug), remembering prime_einval so we never spam [RED] every 2s.
+static int aff_set_replay(const vka_aff_masks *topo, uint32_t want, int *prime_einval, uint32_t *applied) {
+    int err = 0;
+    if (aff_try(0, want, &err) == 0) { if (applied) *applied = want; return 0; }
+    if (err == EINVAL && topo && want == topo->prime && topo->prime) {
+        if (prime_einval) *prime_einval = 1;
+        uint32_t fb = vka_aff_wide_replay(topo);
+        int e2 = 0;
+        if (fb && fb != want && aff_try(0, fb, &e2) == 0) { if (applied) *applied = fb; return 0; }
+        if (e2 == EINVAL && topo->mid && topo->mid != fb && aff_try(0, topo->mid, &e2) == 0) { if (applied) *applied = topo->mid; return 0; }
+        return -1;
+    }
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("sched_setaffinity(0, %#x): errno %d", want, err);
+    return -1;
 }
 static void aff_check(void) {
     static unsigned r_was, a_was, auto_cur;
-    static int auto_done, topo_read, prime_on, below_cnt, ncpu, throttled, cool_cnt;
+    static int auto_done, topo_read, prime_on, below_cnt, ncpu, throttled, cool_cnt, prime_einval, einval_logged;
     static long info_khz[32];
     static vka_aff_masks topo;
     static uint64_t last_f, prev_cpu, last_cap_ns;
@@ -82,12 +103,16 @@ static void aff_check(void) {
         if (!auto_done) {
             if (!topo_read) { ncpu = vka_aff_read_sysfs("cpuinfo_max_freq", info_khz, 32); topo = ncpu > 0 ? vka_aff_compute(info_khz, ncpu) : (vka_aff_masks){0}; topo_read = 1; }
             uint32_t init_mask = (mid_first && topo.mid && topo.prime) ? topo.mid : vka_aff_current_replay(&topo, info_khz, ncpu, throttled, &throttled);
-            if (!init_mask) {
-                auto_done = 1;
-            } else if (aff_set(0, init_mask) == 0) {
-                auto_done = 1; auto_cur = init_mask; last_cap_ns = wns();
-                VLOG("DM_VK_AFF_AUTO: replay thread pinned to CPU mask %#x (mid %#x, prime %#x, little %#x%s)",
-                     init_mask, topo.mid, topo.prime, topo.little, throttled ? ", prime throttled" : "");
+            if (prime_einval && init_mask == topo.prime) init_mask = vka_aff_wide_replay(&topo);
+            auto_done = 1; last_cap_ns = wns();
+            if (init_mask) {
+                uint32_t applied = 0;
+                if (aff_set_replay(&topo, init_mask, &prime_einval, &applied) == 0) {
+                    auto_cur = applied;
+                    VLOG("DM_VK_AFF_AUTO: replay thread pinned to CPU mask %#x (mid %#x, prime %#x, little %#x%s)",
+                         applied, topo.mid, topo.prime, topo.little,
+                         prime_einval ? ", prime EINVAL fallback" : throttled ? ", prime throttled" : "");
+                }
             }
         } else if (!mid_first && topo.mid && topo.prime) {
             uint64_t now = wns();
@@ -101,9 +126,20 @@ static void aff_check(void) {
                     if (++cool_cnt < 2) want = auto_cur;
                     else { throttled = 0; cool_cnt = 0; }
                 }
-                if (want && want != auto_cur && aff_set(0, want) == 0) {
-                    auto_cur = want;
-                    VLOG("DM_VK_AFF_AUTO: replay thread mask -> %#x (%s)", want, throttled ? "prime core throttled, widened to mid|prime" : "prime core recovered");
+                if (prime_einval && want == topo.prime) want = vka_aff_wide_replay(&topo);
+                if (want && want != auto_cur) {
+                    uint32_t applied = 0;
+                    if (aff_set_replay(&topo, want, &prime_einval, &applied) == 0) {
+                        if (applied != auto_cur) {
+                            auto_cur = applied;
+                            VLOG("DM_VK_AFF_AUTO: replay thread mask -> %#x (%s)", applied,
+                                 prime_einval ? "prime-only rejected (EINVAL), using mid|prime"
+                                 : throttled ? "prime core throttled, widened to mid|prime" : "prime core recovered");
+                        } else if (prime_einval && !einval_logged) {
+                            einval_logged = 1;
+                            VLOG("DM_VK_AFF_AUTO: prime-only mask %#x rejected (EINVAL), staying on mid|prime mask %#x", want, applied);
+                        }
+                    }
                 }
             }
         }

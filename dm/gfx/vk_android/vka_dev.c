@@ -897,9 +897,19 @@ int vka_gate_drain(uint64_t timeout_ns) {
 // given back was freed anyway after 2 s, and the present waited on the queue: on the Adreno 840 phone the system server restarted (a soft reboot) a few seconds later
 static _Atomic int g_hung;
 int vka_hung(void) { return atomic_load_explicit(&g_hung, memory_order_acquire); }
-uint64_t vka_hang_ns(void) {
+static uint64_t vka_hang_base_ns(void) {
     double s = VKA_ENVF("DM_VK_HANG_S", 6.0); if (!(s > 0.5)) s = 6.0;
     return (uint64_t)(s * 1e9);
+}
+uint64_t vka_hang_ns(void) {
+    uint64_t base = vka_hang_base_ns();
+    int active = 0; uint64_t last_ns = 0;
+    vka_pso_compile_state(&active, &last_ns);
+    if (active > 0 || (last_ns && now_ns() - last_ns < 2000000000ull)) {
+        uint64_t ext = 20000000000ull;
+        return base > ext ? base : ext;
+    }
+    return base;
 }
 static void *hang_exit_main(void *arg) { (void)arg; pthread_setname_np(pthread_self(), "vk-hang"); dm_host_shutdown("GPU hang"); return NULL; }
 void vka_exec_hang_report(uint64_t fence);   // vka_exec.c: what the stuck submission held
@@ -958,9 +968,59 @@ VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
         struct timespec ts = {0, 250000}; nanosleep(&ts, NULL);
     }
 }
+typedef struct {
+    uint64_t stall_t0, total_t0, last_comp;
+    int logged;
+} hang_watch;
+
+// Advances a 500 ms stall watchdog, extending the timeout to 20s while shader compiles are active
+// and resetting the stall elapsed timer as compiles finish (capped at 30s total). Returns 1 on hang.
+static int hang_watch_step(hang_watch *w, uint64_t t, int *active_out, double *total_s_out) {
+    int active = 0; uint64_t last_comp = 0;
+    vka_pso_compile_state(&active, &last_comp);
+    if (!w->stall_t0) {
+        w->stall_t0 = t - 500000000ull;
+        w->total_t0 = w->stall_t0;
+        w->last_comp = last_comp;
+        w->logged = 0;
+    }
+    if (last_comp > w->last_comp) {
+        w->last_comp = last_comp;
+        w->stall_t0 = t;
+    }
+    uint64_t base_ns = vka_hang_base_ns();
+    uint64_t comp_ns = base_ns > 20000000000ull ? base_ns : 20000000000ull;
+    uint64_t cap_ns = comp_ns > 30000000000ull ? comp_ns : 30000000000ull;
+    uint64_t limit = active > 0 ? comp_ns : base_ns;
+    uint64_t total = t - w->total_t0;
+    if (active_out) *active_out = active;
+    if (total_s_out) *total_s_out = total / 1e9;
+    return (t - w->stall_t0) >= limit || total >= cap_ns;
+}
+
+int vka_wait_slot_fence(VkFence vf) {
+    hang_watch w = {0};
+    for (;;) {
+        if (vka_hung()) return 0;
+        VkResult r = vk.vkWaitForFences(V.dev, 1, &vf, VK_TRUE, 500000000ull);
+        if (r == VK_SUCCESS) return 1;
+        if (r == VK_ERROR_DEVICE_LOST) { vka_device_lost("vkWaitForFences"); return 0; }
+        if (r != VK_TIMEOUT) {
+            char msg[64]; snprintf(msg, sizeof msg, "vkWaitForFences %d (the device is lost)", r);
+            uint64_t done = vka_done(); hang_declare(done + 1, done, 0, msg);
+            return 0;
+        }
+        uint64_t t = now_ns(); int active = 0; double st = 0;
+        if (!hang_watch_step(&w, t, &active, &st)) continue;
+        VRED("command buffer slot fence not reached in %.1f s (%d compile(s) active): refusing to reuse in-flight slot", st, active);
+        uint64_t done = vka_done(); hang_declare(done + 1, done, st, "command buffer slot fence timeout");
+        return 0;
+    }
+}
+
 static void *completion_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_host_fp("vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
-    uint64_t stall_t0 = 0, stall_at = 0; int stall_logged = 0;
+    hang_watch watch = {0}; uint64_t stall_at = 0;
     for (;;) {
         pthread_mutex_lock(&g_fmu);
         while (g_done >= g_submitted) pthread_cond_wait(&g_scv, &g_fmu);
@@ -978,15 +1038,19 @@ static void *completion_main(void *arg) {
             }
             uint64_t t = now_ns();
             if (r == VK_TIMEOUT && v <= done) {   // no progress in this wait
-                if (!stall_t0 || stall_at != done) { stall_t0 = t - 500000000ull; stall_at = done; stall_logged = 0; }
-                double st = (t - stall_t0) / 1e9;
-                if (st >= 2 && !stall_logged) { stall_logged = 1; VRED("GPU: fence %llu not reached after %.1f s (at %llu, %llu handed to the queue)", (unsigned long long)want, st, (unsigned long long)v, (unsigned long long)vka_fence_queued()); }
-                if (t - stall_t0 < vka_hang_ns()) continue;
+                if (stall_at != done) { memset(&watch, 0, sizeof watch); stall_at = done; }
+                int active = 0; double st = 0;
+                int hung = hang_watch_step(&watch, t, &active, &st);
+                if (!watch.logged && (t - watch.stall_t0) >= 2000000000ull) {
+                    if (!active) { watch.logged = 1; VRED("GPU: fence %llu not reached after %.1f s (at %llu, %llu handed to the queue)", (unsigned long long)want, (t - watch.stall_t0) / 1e9, (unsigned long long)v, (unsigned long long)vka_fence_queued()); }
+                    else if ((t - watch.total_t0) >= 6000000000ull) { watch.logged = 1; VLOG("GPU: fence %llu waiting %.1f s while %d shader compile(s) active (at %llu, %llu handed to the queue)", (unsigned long long)want, st, active, (unsigned long long)v, (unsigned long long)vka_fence_queued()); }
+                }
+                if (!hung) continue;
                 hang_declare(want, v, st, "no progress");
             } else if (r && r != VK_TIMEOUT) {
                 char w[64]; snprintf(w, sizeof w, "vkWaitSemaphores %d (the device is lost)", r);
                 hang_declare(want, v, 0, w);
-            } else stall_t0 = 0;
+            } else memset(&watch, 0, sizeof watch);
         }
         if (vka_hung()) v = sub;   // every fence submitted so far is taken as done: its CPU-side effects run, the guest's waits return
         if (v > sub) v = sub;

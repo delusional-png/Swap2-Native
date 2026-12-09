@@ -297,10 +297,18 @@ static int park_add(vka_img *im) { if (g_npark >= park_cap()) return 0; g_park[g
 static int park_del(vka_img *im) { for (int i = 0; i < g_npark; i++) if (g_park[i].im == im) { g_park[i] = g_park[--g_npark]; return 1; } return 0; }
 static unsigned slots_let_go(vka_img *im);   // ("Pool slots of an image that goes", at the pool slot memo)
 static uint64_t g_pfb_eager_bytes;   // (under g_tmu) bytes of live images created solely by POOL_FB blind-eager fallback
+static _Atomic int g_ovl_dirty_cnt;  // count of live images with ovl_dirty == 1 (updated under g_tmu)
+static inline void ovl_set_dirty(vka_img *im, int v) {
+    if (im->ovl_dirty != (uint8_t)v) {
+        im->ovl_dirty = (uint8_t)v;
+        atomic_fetch_add_explicit(&g_ovl_dirty_cnt, v ? 1 : -1, memory_order_relaxed);
+    }
+}
 static void unref_locked_at(vka_img *im, uint64_t fence) {
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     if (--im->refs) return;
     if (g_park_ok && !im->par && !im->nkids && im->gpu_owned && im->mem && !im->holds && park_frames() && park_add(im)) { map_del_im(im); return; }   // (parked: refs 0, still live)
+    ovl_set_dirty(im, 0);
     if (im->pfb_eager) { g_pfb_eager_bytes -= im->pfb_eager_bytes; im->pfb_eager = 0; im->pfb_eager_bytes = 0; }
     park_del(im);   // (a parked image let go for good: a holder's drop, its pool dropped, or expired)
     map_del_im(im);
@@ -1583,7 +1591,7 @@ static int ovl_sync_copy_locked(vka_img *src, vka_img *dst, const vka_ovl_copy *
     if (!nr) return 0;
     vk.vkCmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, nr, reg);
     vka_barrier(cb);
-    dst->gpu_owned = 1; dst->gpu_write_seq = src->gpu_write_seq; dst->ovl_dirty = 0;
+    dst->gpu_owned = 1; dst->gpu_write_seq = src->gpu_write_seq; ovl_set_dirty(dst, 0);
     img_touch(dst); img_touch(src);
     static _Atomic int n;
     if (atomic_fetch_add(&n, 1) < 16)
@@ -1629,7 +1637,7 @@ void vka_tex_sync_overlap(vka_img *im, VkCommandBuffer cb) {
         }
         int bar = 1;
         if (best) ovl_sync_copy_locked(best, im, &best_mc, cb, &bar);
-        else im->ovl_dirty = 0;
+        else ovl_set_dirty(im, 0);
     }
     pthread_mutex_unlock(&g_tmu);
 }
@@ -2036,7 +2044,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 }
                 if (best) {
                     if (cb && !g_rp_open && cb == vka_rp_cb()) { int bar = 1; ovl_sync_copy_locked(best, im, &best_mc, cb, &bar); }
-                    else { im->ovl_dirty = 1; ovl_sync_queue_locked(best); }
+                    else { ovl_set_dirty(im, 1); ovl_sync_queue_locked(best); }
                 }
             }
         }
@@ -2297,7 +2305,7 @@ static void img_written_locked(vka_img *im, const char *file, int line) {
                              (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, (unsigned long long)vka_frame(), file, line, im->track ? "it was tracked" : "it was not tracked");
     }
     im->gpu_owned = 1;
-    im->ovl_dirty = 0;
+    ovl_set_dirty(im, 0);
     im->gpu_write_seq = ++g_gpu_write_seq;
     img_touch(im);
     if (im->bc_src) bc_sync_queue_locked(im);
@@ -2307,7 +2315,7 @@ static void img_written_locked(vka_img *im, const char *file, int line) {
             vka_img *o = g_live[i]; vka_ovl_copy mc;
             if (o == im || o->par == im || !ranges_meet(o->mem, o->L.size, im->mem, im->L.size) || img_pool_dead(o) || o->vpool || o->rs) continue;
             if (ovl_sync_match(im, o, &mc)) {
-                o->ovl_dirty = 1;
+                ovl_set_dirty(o, 1);
                 if (!queued) { ovl_sync_queue_locked(im); queued = 1; }
                 atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);   // invalidate view memo so reads sync first
             } else if (o->gpu_owned && !o->superseded && !o->par && !o->nkids && !o->holds) {
@@ -3275,7 +3283,7 @@ int vka_tex_id_target(int id) {
     return t;
 }
 int vka_tex_id_ovl_pending(int id) {
-    if (id <= 0 || !VKA_ENV("DM_VK_OVERLAP_SYNC", 1)) return 0;
+    if (id <= 0 || !atomic_load_explicit(&g_ovl_dirty_cnt, memory_order_relaxed) || !VKA_ENV("DM_VK_OVERLAP_SYNC", 1)) return 0;
     pthread_mutex_lock(&g_tmu);
     smap_ent *e = id < g_ntreg && g_treg[id].t.serial ? map_get(g_treg[id].t.serial) : NULL;
     int r = e && e->im && e->im->ovl_dirty;

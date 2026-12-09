@@ -2011,6 +2011,11 @@ void vka_pso_work_stats(int *active, int *queued) {
     int n = 0; for (int i = 0; i < NBUILD; i++) n += atomic_load(&g_build[i].tid) > 0;
     if (active) *active = n; if (queued) *queued = atomic_load(&g_as_depth);
 }
+void vka_pso_compile_state(int *active, uint64_t *last_ns) {
+    int n = 0; for (int i = 0; i < NBUILD; i++) n += atomic_load_explicit(&g_build[i].tid, memory_order_relaxed) > 0;
+    if (active) *active = n;
+    if (last_ns) *last_ns = atomic_load_explicit(&g_last_compile_ns, memory_order_relaxed);
+}
 static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int prewarm, int async, uint64_t t_make);
 static void *as_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "vk-psoasync"); vka_host_fp("vk-psoasync");

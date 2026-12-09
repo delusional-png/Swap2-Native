@@ -107,6 +107,11 @@ static inline uint32_t vka_aff_replay_for_caps(const vka_aff_masks *m, const lon
     return (thr && m && m->fast) ? m->fast : (m ? m->replay : 0);
 }
 
+// Fallback replay mask when exclusive prime pinning fails with EINVAL (e.g. Android cpuset/hotplug): widen to mid|prime (fast), else mid.
+static inline uint32_t vka_aff_wide_replay(const vka_aff_masks *m) {
+    return m ? (m->fast ? m->fast : m->mid) : 0;
+}
+
 static inline uint32_t vka_aff_current_replay(const vka_aff_masks *m, const long *info_khz, int n, int was_throttled, int *out_throttled) {
     long cur[32] = {0};
     int k = vka_aff_read_sysfs("scaling_max_freq", cur, 32);

@@ -71,6 +71,13 @@ int main(void) {
     rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_cool, 8, 1, &thr);
     CHECK(thr == 0 && rm == 0x80u, "SD8G3 recovered: want thr=0 mask 0x80, got thr=%d mask %#x", thr, rm);
 
+    // Wide fallback mask on prime EINVAL: fast (mid|prime = 0xfc) on SD8G3, fast (0xf0) on 4+4, 0 on homogeneous
+    CHECK(vka_aff_wide_replay(&sd) == 0xfcu, "SD8G3 wide fallback: want 0xfc, got %#x", vka_aff_wide_replay(&sd));
+    vka_aff_masks bl = vka_aff_compute(bl44, 8);
+    CHECK(vka_aff_wide_replay(&bl) == 0xf0u, "4+4 wide fallback: want 0xf0, got %#x", vka_aff_wide_replay(&bl));
+    vka_aff_masks hm = vka_aff_compute(homo, 4);
+    CHECK(vka_aff_wide_replay(&hm) == 0u, "homogeneous wide fallback: want 0, got %#x", vka_aff_wide_replay(&hm));
+
     printf("t_android_aff: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }
