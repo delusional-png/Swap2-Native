@@ -1571,7 +1571,7 @@ static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
         if (g_wk.pool[st]) return BH_POOL;
         const vka_res *r = g_wk.r[st];
         int exact = VKA_ENV("DM_VK_RP_EXACT_ALIAS", 1);
-        for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && (exact ? vka_tex_id_in_pass_exact(r[i].tid) : vka_tex_id_in_pass(r[i].tid))) return BH_TEX;
+        for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && (exact ? vka_tex_id_in_pass(r[i].tid) : vka_tex_id_in_pass(r[i].tid))) return BH_TEX;
     }
     return BH_NONE;
 }
