@@ -2459,10 +2459,10 @@ static void dispatch_off(uint64_t key) {
     vka_barrier(g_cb);
     static _Atomic int said; if (atomic_fetch_add(&said, 1) < 8) VLOG("dispatch of %016llx left out (DM_VK_DISPATCH_OFF): %d storage images cleared to zero", (unsigned long long)key, n);
 }
-// Compute dispatch ring (diagnostic, zero locks and no log on the hot path): the last 64 dispatches the replay recorded, dumped oldest first at a GPU hang (vka_exec.c
+// Compute dispatch ring (diagnostic, zero locks and no log on the hot path): the last 1024 dispatches the replay recorded, dumped oldest first at a GPU hang (vka_exec.c
 // vka_exec_hang_report). DM_VK_SKIP_CS=<hash>[,<hash>...] (up to 32 64-bit hex shader hashes, read once): a dispatch of a listed compute program is not recorded, so a
 // shader that hangs the GPU can be isolated without a profile change (the skip is logged once per hash, never per dispatch)
-enum { CS_RING_N = 64, CS_SKIP_MAX = 32 };
+enum { CS_RING_N = 1024, CS_SKIP_MAX = 32 };
 typedef struct { uint64_t sub_seq; uint32_t queue_serial; uint64_t shader_hash; uint32_t gx, gy, gz; uint8_t indirect; } vka_cs_rec;
 static vka_cs_rec g_cs_ring[CS_RING_N]; static uint32_t g_cs_head;
 static uint64_t g_skip_cs[CS_SKIP_MAX]; static int g_skip_cs_n = -1; static uint32_t g_skip_cs_said;
@@ -2489,9 +2489,17 @@ static void cs_ring_put(uint64_t key, uint32_t x, uint32_t y, uint32_t z, int in
 }
 void vka_cs_ring_dump(void) {
     uint32_t n = g_cs_head < CS_RING_N ? g_cs_head : CS_RING_N;
+    // Only queue 2's dispatches are logged: the freezing submission at GPU done + 1 is on queue 2, and queue 1's
+    // dispatches would otherwise push it out of the ring. Keep the last 128 queue-2 entries, oldest first.
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (g_cs_ring[(g_cs_head - n + i) % CS_RING_N].queue_serial == 2) seen++;
+    uint32_t skip = seen > 128 ? seen - 128 : 0, shown = 0;
     for (uint32_t i = 0; i < n; i++) {
         const vka_cs_rec *r = &g_cs_ring[(g_cs_head - n + i) % CS_RING_N];
-        LOG("[vk] hang-cs #%d: sub=%llu q=%u cs=%016llx dispatch=%ux%ux%u%s", (int)i, (unsigned long long)r->sub_seq, r->queue_serial,
+        if (r->queue_serial != 2) continue;
+        if (skip) { skip--; continue; }
+        LOG("[vk] hang-cs #%d: sub=%llu q=%u cs=%016llx dispatch=%ux%ux%u%s", (int)shown++, (unsigned long long)r->sub_seq, r->queue_serial,
             (unsigned long long)r->shader_hash, r->gx, r->gy, r->gz, r->indirect ? " indirect" : "");
     }
 }
