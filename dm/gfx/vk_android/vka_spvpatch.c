@@ -1883,11 +1883,11 @@ fail:
 #undef FAIL
 }
 
-enum { LG_GLCompute = 5, LG_SCFunction = 7, LG_OpIAdd = 128, LG_OpLogicalOr = 166, LG_OpLogicalAnd = 167, LG_OpLogicalNot = 168, LG_OpULessThan = 176, LG_OpControlBarrier = 224 };
+enum { LG_GLCompute = 5, LG_SCFunction = 7, LG_OpFunctionCall = 57, LG_OpIAdd = 128, LG_OpLogicalOr = 166, LG_OpLogicalAnd = 167, LG_OpLogicalNot = 168, LG_OpULessThan = 176 };
 typedef struct {
     uint32_t id, merge_id;
     size_t start, end, term_w, merge_w, loop_merge_w, last_var_end;
-    uint8_t has_phi, has_barrier, patch;
+    uint8_t has_phi, patch;
 } lg_blk;
 typedef struct {
     size_t start, end;
@@ -1923,15 +1923,39 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
     int nfns = 0, fn_cap = 0;
     if (!id_to_blk || !is_i64_t || !is_i64_v || !def_in_loop || !marked) FAIL("out of memory");
 
-    uint32_t eps[16]; int nep = 0;
+    // A GLCompute entry point's helper functions (OpFunctionCall, transitively) carry the same persistent-queue
+    // loops as its body, so they are guarded too; reach[] is the set of function ids reachable from a GLCompute entry
+    uint8_t *reach = calloc(bound, 1);
+    if (!reach) FAIL("out of memory");
+    {
+        size_t ff = nw;
+        for (size_t i = 5; i < nw;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+            if (op == OpEntryPoint && len >= 4 && w[i + 1] == LG_GLCompute && w[i + 2] < bound) reach[w[i + 2]] = 1;
+            if (op == OpFunction) { ff = i; break; }
+            i += len;
+        }
+        int changed;
+        do {
+            changed = 0;
+            uint32_t cur = 0;
+            for (size_t i = ff; i < nw;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+                if (op == OpFunction) cur = w[i + 2];
+                else if (op == LG_OpFunctionCall && len >= 4 && cur < bound && reach[cur] && w[i + 3] < bound && !reach[w[i + 3]]) { reach[w[i + 3]] = 1; changed = 1; }
+                i += len;
+            }
+        } while (changed);
+    }
     uint32_t t_u32 = 0, t_bool = 0, p_fn_u32 = 0, c0 = 0, c1 = 0, c_cap = 0;
     size_t first_fn = nw;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
         if (first_fn == nw) {
-            if (op == OpEntryPoint && len >= 4 && w[i + 1] == LG_GLCompute && nep < 16) eps[nep++] = w[i + 2];
-            else if (op == OpTypeInt && len == 4 && w[i + 1] < bound) {
+            if (op == OpTypeInt && len == 4 && w[i + 1] < bound) {
                 if (w[i + 2] == 64) is_i64_t[w[i + 1]] = 1;
                 if (w[i + 2] == 32 && !w[i + 3] && !t_u32) t_u32 = w[i + 1];
             } else if (op == OpTypeBool && len == 2 && w[i + 1] < bound && !t_bool) t_bool = w[i + 1];
@@ -1947,9 +1971,7 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
         if (op == OpFunction) {
             if (len < 5) FAIL("bad OpFunction at word %zu", i);
             if (first_fn == nw) first_fn = i;
-            int is_ep = 0;
-            for (int e = 0; e < nep; e++) if (eps[e] == w[i + 2]) { is_ep = 1; break; }
-            if (!is_ep) { i += len; continue; }
+            if (w[i + 2] >= bound || !reach[w[i + 2]]) { i += len; continue; }
             if (nfns == fn_cap) {
                 int nc = fn_cap ? fn_cap * 2 : 4;
                 lg_fn *p = realloc(fns, (size_t)nc * sizeof *fns);
@@ -1994,7 +2016,6 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
                 if (jop == OpLabel) FAIL("nested OpLabel without terminator at word %zu", j);
                 if (jop == OpVariable) cur->last_var_end = j + jlen;
                 else if (jop == OpPhi) cur->has_phi = 1;
-                else if (jop == LG_OpControlBarrier) cur->has_barrier = 1;
                 else if (jop == OpLoopMerge) { if (jlen < 4) FAIL("bad OpLoopMerge at word %zu", j); cur->loop_merge_w = cur->merge_w = j; }
                 else if (jop == OpSelectionMerge) { if (jlen < 3) FAIL("bad OpSelectionMerge at word %zu", j); cur->merge_w = j; }
                 if (!pf_no_result(jop) && jlen >= 3 && w[j + 1] < bound && w[j + 2] < bound && is_i64_t[w[j + 1]]) is_i64_v[w[j + 2]] = 1;
@@ -2011,7 +2032,7 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
         }
         i += len;
     }
-    if (!nep || !nfns) goto cleanup;
+    if (!nfns) goto cleanup;
 
     int total_guarded = 0;
     for (int fi = 0; fi < nfns; fi++) {
@@ -2037,11 +2058,10 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
             if (b_m < 0) FAIL("bad loop merge target %u", merge_id);
 
             memset(vis, 0, (size_t)fn->nblks);
-            int qh = 0, qt = 0, has_barrier = 0;
+            int qh = 0, qt = 0;
             vis[b_h] = 1; q[qt++] = b_h;
             while (qh < qt) {
                 int c = q[qh++];
-                if (fn->blks[c].has_barrier) has_barrier = 1;
                 size_t t = fn->blks[c].term_w;
                 uint32_t top = w[t] & 0xffff, tlen = w[t] >> 16;
                 if (top == OpBranch && tlen >= 2) {
@@ -2066,7 +2086,6 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
                     }
                 }
             }
-            if (has_barrier) continue;
 
             size_t term = fn->blks[b_h].term_w;
             uint32_t top = w[term] & 0xffff, tlen = w[term] >> 16;
@@ -2227,14 +2246,14 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
     *out_nw = o.n;
     *guarded = total_guarded;
     for (int fi = 0; fi < nfns; fi++) free(fns[fi].blks);
-    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked);
+    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked); free(reach);
     return o.w;
 
 fail:
     free(o.w);
 cleanup:
     for (int fi = 0; fi < nfns; fi++) free(fns[fi].blks);
-    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked);
+    free(fns); free(vis); free(q); free(id_to_blk); free(is_i64_t); free(is_i64_v); free(def_in_loop); free(marked); free(reach);
     return NULL;
 #undef FAIL
 }

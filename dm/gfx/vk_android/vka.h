@@ -475,10 +475,18 @@ void vka_samp_pool_seed(int base);                  // a sampler pool at this ba
 // binding, ended by 0 (the format 0 for a sampled image); all zero = none (vka_draw.c img_retype_of). A set 0 binding names one variable, so the entry needs no kind
 #define VKA_IMGRT_MAX 16   // (8 before 2026-12-01: Unreal's compute cfbe5846dcc91303 binds more; compute prewarm records of 8 are read too, vka_pso.c)
 typedef struct { uint32_t b[VKA_IMGRT_MAX]; } vka_imgrt;
+// Idle shader modules: DM_VK_MOD_EVICT_MS (default VKA_MOD_EVICT_MS_DEFAULT, 0 = off) destroys a shader's module that no
+// pipeline has asked for in this long, giving the driver's memory back; the next pipeline that needs it makes it again
+// (vka_shader_module). A pipeline build holds the module it uses through vka_shader_mod_ref, so an eviction on another
+// thread never destroys one under a build; modules shared by two variants (the base also a mesh-compute module) are kept
+// while either variant still references them
+#define VKA_MOD_EVICT_MS_DEFAULT 30000
 typedef struct vka_shader {
     uint64_t key; const dmsh_vk_entry *e; const dmsh_vk_bind *b;
     const vka_shlib *lib;               // the library the entry is in (its header's translator answers; its other modules)
     VkShaderModule mods[DMSH_VK_MOD_MAX + 1];   // by DMSH_VK_MOD_* variant, made when a pipeline first asks (the base when the shader is made)
+    uint64_t mod_used[DMSH_VK_MOD_MAX + 1];     // now_ns of the last pipeline that asked for mods[v], for idle eviction (DM_VK_MOD_EVICT_MS)
+    _Atomic int mod_refs[DMSH_VK_MOD_MAX + 1];  // pipeline builds holding mods[v] (vka_shader_mod_ref); an idle eviction skips a held module
     struct vka_vinmod *vin;             // vertex modules with integer-fed inputs retyped, by masks (vka_shader_vin_module)
     struct vka_vinmod *fout;            // pixel modules with float outputs retyped for integer targets, by masks (vka_shader_fout_module)
     struct vka_imgmod *imgm;            // modules with storage and sampled images retyped for integer textures, by vka_imgrt (vka_shader_img_module)
@@ -501,6 +509,7 @@ const char *vka_shader_lib_path(void);   // the library file loaded ("" before o
 vka_shader *vka_shader_by_key(uint64_t key);   // the game library's shader of key (the library loaded first if needed); NULL = not there or refused
 const vka_shlib *vka_shader_game_lib(void);   // the game's library, loaded if it is not yet; NULL = none usable
 VkShaderModule vka_shader_module(vka_shader *s, int variant);
+void vka_shader_mod_ref(vka_shader *s, int variant, int on);   // +1 / -1 held by a pipeline build around vkCreate*Pipelines: an idle eviction skips it
 uint32_t vka_shader_sg_pin(int stage);              // DMSH_VK_STAGE_*: the subgroup size its subgroup shaders' pipelines require (vka_shader.c sg_plan), 0 = none
 VkShaderModule vka_shader_cs_module(vka_shader *s);  // a compute shader's module: its DMSH_VK_MOD_SHUFFLE_LDS one where the device takes it (vka_shader.c shuffle_plan), else the base
 int vka_shader_cs_variant(vka_shader *s);            // the DMSH_VK_MOD_* variant vka_shader_cs_module gives (DMSH_VK_MOD_SHUFFLE_LDS or DMSH_VK_MOD_BASE)

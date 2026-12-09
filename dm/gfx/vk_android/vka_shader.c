@@ -552,17 +552,62 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     if (r) { snprintf(err, errn, "vkCreateShaderModule %d (variant %u of %016llx)", r, m->variant, (unsigned long long)key); *why = err; return VK_NULL_HANDLE; }
     return mod;
 }
+// ---------- Idle shader modules (DM_VK_MOD_EVICT_MS) ----------
+// A module can be destroyed once the pipelines built from it are made: they keep what they compiled (Vulkan lets
+// vkDestroyShaderModule run under a live pipeline). One that no pipeline has asked for in DM_VK_MOD_EVICT_MS is
+// destroyed to give the driver's memory back; the next pipeline that needs it makes it again (spv_module). A build
+// holds its module through vka_shader_mod_ref, and the eviction (under g_mu) skips any held module, so it never takes
+// one out from under a concurrent pipeline creation. A module two variants share (the base is also the mesh-compute
+// module) is destroyed once, only when neither variant holds it.
+static uint64_t mod_evict_ns(void) { return (uint64_t)VKA_ENV("DM_VK_MOD_EVICT_MS", VKA_MOD_EVICT_MS_DEFAULT) * 1000000ull; }
+void vka_shader_mod_ref(vka_shader *s, int variant, int on) {
+    if (s && variant >= 0 && variant <= DMSH_VK_MOD_MAX) atomic_fetch_add(&s->mod_refs[variant], on ? 1 : -1);
+}
+// (caller holds g_mu) 1 = the handle is the one about to be returned, held by a build, or was asked for within the idle window
+static int mod_held(vka_shader *s, VkShaderModule m, int keep, uint64_t now, uint64_t ms) {
+    uint64_t used = 0;
+    for (int w = 0; w <= DMSH_VK_MOD_MAX; w++) if (s->mods[w] == m) {
+        if (w == keep) return 1;
+        if (s->mod_used[w] > used) used = s->mod_used[w];
+        if (atomic_load(&s->mod_refs[w]) > 0) return 1;
+    }
+    return used > now || now - used < ms;
+}
+// (caller holds g_mu) Destroy s's modules no pipeline has asked for in DM_VK_MOD_EVICT_MS, but not keep (the one about to be returned)
+static void mod_evict(vka_shader *s, int keep) {
+    uint64_t ms = mod_evict_ns(); if (!ms) return;
+    uint64_t now = now_ns();
+    for (int v = 0; v <= DMSH_VK_MOD_MAX; v++) {
+        VkShaderModule m = s->mods[v];
+        if (!m || mod_held(s, m, keep, now, ms)) continue;
+        uint64_t idle = now - s->mod_used[v];
+        for (int w = 0; w <= DMSH_VK_MOD_MAX; w++) if (s->mods[w] == m) s->mods[w] = VK_NULL_HANDLE;
+        vk.vkDestroyShaderModule(V.dev, m, NULL);
+        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx variant %d: idle module destroyed after %llu ms (DM_VK_MOD_EVICT_MS=0 keeps them); the next pipeline makes it again",
+                                                                  (unsigned long long)s->key, v, (unsigned long long)idle / 1000000ull);
+    }
+}
 VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     if (variant < 0 || variant > DMSH_VK_MOD_MAX) return VK_NULL_HANDLE;
-    if (s->mods[variant]) return s->mods[variant];
+    pthread_mutex_lock(&g_mu);
+    if (s->mods[variant]) {   // asked for now: touch it, then give back the others that went idle
+        s->mod_used[variant] = now_ns();
+        mod_evict(s, variant);
+        VkShaderModule mod = s->mods[variant];
+        pthread_mutex_unlock(&g_mu);
+        return mod;
+    }
+    pthread_mutex_unlock(&g_mu);
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
     if (!m) return VK_NULL_HANDLE;
     const char *why = NULL; char err[256];
     VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err);
     if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx variant %d: %s", (unsigned long long)s->key, variant, why); return VK_NULL_HANDLE; }
     pthread_mutex_lock(&g_mu);
-    if (s->mods[variant]) { pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); return s->mods[variant]; }
+    if (s->mods[variant]) { s->mod_used[variant] = now_ns(); pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); return s->mods[variant]; }
     s->mods[variant] = mod;
+    s->mod_used[variant] = now_ns();
+    mod_evict(s, variant);
     pthread_mutex_unlock(&g_mu);
     return mod;
 }
@@ -728,7 +773,8 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, emulated ? DMSH_VK_MOD_MESH_COMPUTE : DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
         if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err);
-        if (m && emulated) s->mods[DMSH_VK_MOD_MESH_COMPUTE] = s->mods[DMSH_VK_MOD_BASE];
+        if (s->mods[DMSH_VK_MOD_BASE]) s->mod_used[DMSH_VK_MOD_BASE] = now_ns();
+        if (m && emulated) { s->mods[DMSH_VK_MOD_MESH_COMPUTE] = s->mods[DMSH_VK_MOD_BASE]; s->mod_used[DMSH_VK_MOD_MESH_COMPUTE] = s->mod_used[DMSH_VK_MOD_BASE]; }
         if (!why && emulated && e->stage == DMSH_VK_STAGE_MS) {
             VkShaderModule vs = vka_shader_module(s, DMSH_VK_MOD_MESH_VERTEX);
             if (!vs) why = "no pulling vertex module for emulated mesh shader";
@@ -737,7 +783,7 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
                 if (!v || !ve) { free(v); free(ve); why = "no mesh vertex metadata memory"; }
                 else { *ve = *e; ve->stage = DMSH_VK_STAGE_VS; ve->bind_count = 0; ve->vin_mask = 0; ve->vin_types = 0;
                     ve->flags = DMSH_VK_F_MESH_FALLBACK | DMSH_VK_F_GL_DEPTH;
-                    v->key = key; v->e = ve; v->lib = L; v->mods[DMSH_VK_MOD_BASE] = vs; s->mesh_vertex = v;
+                    v->key = key; v->e = ve; v->lib = L; v->mods[DMSH_VK_MOD_BASE] = vs; v->mod_used[DMSH_VK_MOD_BASE] = now_ns(); s->mesh_vertex = v;
                     const dmsh_vk_module *pm = vka_shlib_module(L, e, DMSH_VK_MOD_MESH_VERTEX); size_t pn = 0; char pe[64];
                     uint32_t *pw = pm ? vka_shlib_spirv(L, pm, &pn, pe, sizeof pe) : NULL;
                     s->mesh_count_off = pw ? mesh_count_offset(pw, pn / 4) : -1; free(pw);

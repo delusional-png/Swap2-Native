@@ -64,16 +64,28 @@ int main(void) {
     check_case("case2_branch_no_phi", spv_case2, sizeof spv_case2 / 4, 1024, 1, val);
     check_case("case3_branch_with_phi", spv_case3_phi, sizeof spv_case3_phi / 4, 1024, 1, val);
     check_case("case2_dom_fallback", spv_case2_dom, sizeof spv_case2_dom / 4, 1024, 1, val);
-    check_case("barrier_skipped", spv_barrier, sizeof spv_barrier / 4, 1024, 0, val);
+    check_case("barrier_guarded", spv_barrier, sizeof spv_barrier / 4, 1024, 1, val);
     check_case("fragment_skipped", spv_frag, sizeof spv_frag / 4, 1024, 0, val);
 
-    // Helper function loop is untouched, only the 2 entry loops are guarded
+    // A GLCompute loop with OpControlBarrier is guarded: a persistent-queue compute loop is safe through a uniform
+    // header break, so an OpControlBarrier no longer makes the loop be left alone
+    {
+        size_t bon = 0; int bguarded = 0; char berr[256] = "";
+        uint32_t *bo = vka_spv_loop_guard(spv_barrier, sizeof spv_barrier / 4, 64, &bon, &bguarded, berr, sizeof berr);
+        CHECK(bo != NULL && bguarded == 1, "barrier_loop_patched: guarded=%d expected 1 (err=%s)", bguarded, berr);
+        CHECK(bo && count_op(bo, bon, 176 /* OpULessThan */) == 1, "barrier_loop_patched: expected 1 OpULessThan guard");
+        if (bo && val) CHECK(validate(bo, bon, "barrier_loop_patched"), "barrier_loop_patched valid SPIR-V");
+        free(bo);
+    }
+
+    // A loop in a helper function called by a GLCompute entry point is guarded too, like the entry's own loops
+    // (spv_helper_and_seq: one loop in helper %6, two in entry %1)
     size_t on = 0; int guarded = 0; char err[256] = "";
     uint32_t *o = vka_spv_loop_guard(spv_helper_and_seq, sizeof spv_helper_and_seq / 4, 64, &on, &guarded, err, sizeof err);
-    CHECK(o != NULL && guarded == 2, "helper_and_seq: guarded=%d expected 2", guarded);
+    CHECK(o != NULL && guarded == 3, "helper_and_seq: guarded=%d expected 3", guarded);
     if (o) {
-        CHECK(count_op(o, on, 59 /* OpVariable */) == 1, "expected 1 Function OpVariable");
-        CHECK(count_op(o, on, 176 /* OpULessThan */) == 2, "expected 2 OpULessThan checks");
+        CHECK(count_op(o, on, 59 /* OpVariable */) == 2, "expected 2 Function OpVariables (one per guarded function)");
+        CHECK(count_op(o, on, 176 /* OpULessThan */) == 3, "expected 3 OpULessThan checks");
         if (val) CHECK(validate(o, on, "helper_and_seq"), "helper_and_seq valid SPIR-V");
         free(o);
     }
