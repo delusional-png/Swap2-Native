@@ -2222,7 +2222,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
         int slot = gfx_tex_slot(st), var = st == 1 ? k.fs_variant : DMSH_VK_MOD_BASE;
         uint32_t fu_ = 0, fs_ = 0;
         if (st == 1 && k.fs_variant == VKA_FS_RETYPE) for (uint32_t ci_ = 0; ci_ < k.ncolor && ci_ < 8; ci_++) {
-            int c_ = vkf_int_class(k.cfmt[ci_]);
+            int c_ = vkfmt_class(k.cfmt[ci_]);
             if (c_ && (sh[1]->e->fout_mask >> ci_ & 1) && (sh[1]->e->fout_types >> (2 * ci_) & 3) == DMSH_VK_TYPE_FLOAT) { if (c_ == 1) fu_ |= 1u << ci_; else fs_ |= 1u << ci_; }
         }
         uint32_t vu_ = st == 0 ? k.vin_u : 0, vs_ = st == 0 ? k.vin_s : 0;
