@@ -65,7 +65,7 @@ int main(void) {
     check_case("case3_branch_with_phi", spv_case3_phi, sizeof spv_case3_phi / 4, 1024, 1, val);
     check_case("case2_dom_fallback", spv_case2_dom, sizeof spv_case2_dom / 4, 1024, 1, val);
     check_case("barrier_guarded", spv_barrier, sizeof spv_barrier / 4, 1024, 1, val);
-    check_case("fragment_skipped", spv_frag, sizeof spv_frag / 4, 1024, 0, val);
+    check_case("fragment_guarded", spv_frag, sizeof spv_frag / 4, 1024, 1, val);
 
     // A GLCompute loop with OpControlBarrier is guarded: a persistent-queue compute loop is safe through a uniform
     // header break, so an OpControlBarrier no longer makes the loop be left alone

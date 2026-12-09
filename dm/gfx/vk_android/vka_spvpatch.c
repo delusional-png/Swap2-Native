@@ -1883,7 +1883,7 @@ fail:
 #undef FAIL
 }
 
-enum { LG_GLCompute = 5, LG_SCFunction = 7, LG_OpFunctionCall = 57, LG_OpIAdd = 128, LG_OpLogicalOr = 166, LG_OpLogicalAnd = 167, LG_OpLogicalNot = 168, LG_OpULessThan = 176 };
+enum { LG_SCFunction = 7, LG_OpFunctionCall = 57, LG_OpIAdd = 128, LG_OpLogicalOr = 166, LG_OpLogicalAnd = 167, LG_OpLogicalNot = 168, LG_OpULessThan = 176 };
 typedef struct {
     uint32_t id, merge_id;
     size_t start, end, term_w, merge_w, loop_merge_w, last_var_end;
@@ -1932,7 +1932,7 @@ uint32_t *vka_spv_loop_guard(const uint32_t *w, size_t nw, uint32_t cap, size_t 
         for (size_t i = 5; i < nw;) {
             uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
             if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
-            if (op == OpEntryPoint && len >= 4 && w[i + 1] == LG_GLCompute && w[i + 2] < bound) reach[w[i + 2]] = 1;
+            if (op == OpEntryPoint && len >= 4 && w[i + 2] < bound) reach[w[i + 2]] = 1;
             if (op == OpFunction) { ff = i; break; }
             i += len;
         }

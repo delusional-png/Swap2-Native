@@ -520,18 +520,17 @@ static void fsum(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // DM_VK_LOOP_GUARD=<cap> (default 0 = off): bounds each structured loop without OpControlBarrier in a compute shader's entry function to at most cap iterations
 // (vka_spv_loop_guard), to isolate or work around infinite-loop GPU hangs on the first 3D frame. Logged for the first few patched modules
 static void loop_guard(uint64_t key, int stage, uint32_t **w, size_t *nb) {
-    if (stage != DMSH_VK_STAGE_CS) return;
     int cap = VKA_ENV("DM_VK_LOOP_GUARD", 0);
     if (cap <= 0) return;
     size_t on = 0; int ng = 0; char e[256] = "";
     uint32_t *o = vka_spv_loop_guard(*w, *nb / 4, (uint32_t)cap, &on, &ng, e, sizeof e);
     if (!o) {
-        if (e[0]) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("compute shader %016llx: loop guard not added (%s)", (unsigned long long)key, e); }
+        if (e[0]) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("shader %016llx (stage %d): loop guard not added (%s)", (unsigned long long)key, stage, e); }
         return;
     }
     static _Atomic int nm; static _Atomic long long nla;
     long long all = atomic_fetch_add(&nla, ng) + ng; int k = atomic_fetch_add(&nm, 1) + 1;
-    if (k <= 8 || k % 64 == 0) VLOG("compute shader %016llx: guarded %d loops (cap %d, DM_VK_LOOP_GUARD; %d modules, %lld loops so far)", (unsigned long long)key, ng, cap, k, all);
+    if (k <= 8 || k % 64 == 0) VLOG("shader %016llx (stage %d): guarded %d loops (cap %d, DM_VK_LOOP_GUARD; %d modules, %lld loops so far)", (unsigned long long)key, stage, ng, cap, k, all);
     free(*w); *w = o; *nb = on * 4;
 }
 static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) {
