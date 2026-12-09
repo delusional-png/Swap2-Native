@@ -459,11 +459,13 @@ static uint32_t env_aff_mask(const char *key) {
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     static vka_aff_masks topo;
-    static int ready;
+    static long info_khz[32];
+    static int ready, ncpu;
     const char *auto_e = getenv("DM_VK_AFF_AUTO");
     if (auto_e && *auto_e && !atoi(auto_e)) return 0;
     if (!ready) {
-        topo = vka_aff_topology();
+        ncpu = vka_aff_read_sysfs("cpuinfo_max_freq", info_khz, 32);
+        topo = ncpu > 0 ? vka_aff_compute(info_khz, ncpu) : (vka_aff_masks){0};
         ready = 1;
         if (topo.fast) {
             fprintf(stderr, "[nxlaunch] thread placement: replay=%#x enc=%#x mid=%#x prime=%#x little=%#x\n",
@@ -475,6 +477,7 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, 
     uint32_t ov_enc = env_aff_mask("DM_VK_AFF_ENC");
     const char *mf_e = getenv("DM_VK_AFF_MID_FIRST");
     int mid_first = mf_e && atoi(mf_e) != 0;
+    uint32_t replay_mask = ov_replay ? ov_replay : (mid_first && topo.mid && topo.prime) ? 0 : vka_aff_current_replay(&topo, info_khz, ncpu, 0, NULL);
     if (!topo.fast && !ov_all && !ov_replay && !ov_enc) return -1;
     DIR *d = opendir("/proc/self/task");
     if (!d) return 0;
@@ -494,7 +497,7 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, 
         if (ov_all) {
             mask = ov_all;
         } else if (!strcmp(name, "vk-replay")) {
-            mask = ov_replay ? ov_replay : (mid_first && topo.mid && topo.prime) ? 0 : topo.replay;
+            mask = replay_mask;
         } else if (!strcmp(name, "vk-enc")) {
             mask = ov_enc ? ov_enc : topo.enc;
         } else if (!strcmp(name, "vk-upload") || !strcmp(name, "vk-pcache") || !strcmp(name, "vk-prewarm") || !strcmp(name, "dm-lfthreads")) {

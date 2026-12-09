@@ -527,6 +527,7 @@ typedef struct { seg_t *s; int n, cap; } segvec;
 static struct { uintptr_t lo, hi; } *g_pend; static int g_npend, g_pendcap;
 static pthread_mutex_t g_pendmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pendcv = PTHREAD_COND_INITIALIZER;
 static int pend_overlaps(uintptr_t lo, uintptr_t hi) { for (int i = 0; i < g_npend; i++) if (g_pend[i].lo < hi && lo < g_pend[i].hi) return 1; return 0; }   // under g_pendmu
+static void dq_drain_overlap(uintptr_t lo, uintptr_t hi);
 // Caller holds g_pl (and g_rw for writing under DM_VK_MEM_LOCK_WHOLE); 1 = it waited, with both dropped meanwhile and taken again: the table may have changed
 static int pend_wait(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pendmu); int busy = pend_overlaps(lo, hi); pthread_mutex_unlock(&g_pendmu);
@@ -534,6 +535,7 @@ static int pend_wait(uintptr_t lo, uintptr_t hi) {
     uint64_t t0 = mono_ns();
     if (lock_whole()) pthread_rwlock_unlock(&g_rw);
     pthread_mutex_unlock(&g_pl);
+    dq_drain_overlap(lo, hi);
     pthread_mutex_lock(&g_pendmu); while (pend_overlaps(lo, hi)) pthread_cond_wait(&g_pendcv, &g_pendmu); pthread_mutex_unlock(&g_pendmu);
     pthread_mutex_lock(&g_pl);
     if (lock_whole()) pthread_rwlock_wrlock(&g_rw);
@@ -642,6 +644,110 @@ static void unplace(const seg_t *sp) {
 }
 static void unplace_all(segvec *v) { for (int i = 0; i < v->n; i++) { unplace(&v->s[i]); pend_done(v->s[i].lo, v->s[i].hi); } free(v->s); *v = (segvec){0}; }
 
+// Per-frame time budget for synchronous give-back (DM_VK_GIVEBACK_MS, default 3 ms; 0 = unlimited): segments whose GPU fence is still in flight or that exceed the frame's
+// budget are deferred to subsequent frames (vka_mem_giveback_step from vka_ctl_frame) unless under critical low-RAM pressure. Overlapping placements (pend_wait) and
+// guest releases (vka_mem_release) drain matching deferred segments immediately before touching the range.
+uint64_t vka_frame(void);
+typedef struct { seg_t s; uint64_t fence, frame; } gb_item;
+static gb_item *g_dq; static int g_ndq, g_dqcap; static _Atomic int g_dq_n;
+static uint64_t g_gb_frame, g_gb_frame_ns;
+
+static uint64_t gb_meminfo_kb(const char *txt, const char *k) {
+    size_t n = strlen(k);
+    for (const char *p = txt; *p;) {
+        if (!strncmp(p, k, n)) return strtoull(p + n, NULL, 10);
+        const char *e = strchr(p, '\n'); if (!e) break; p = e + 1;
+    }
+    return 0;
+}
+static int giveback_critical_ram(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last_ns; static int last_crit;
+    uint64_t now = mono_ns();
+    pthread_mutex_lock(&mu);
+    if (last_ns && now - last_ns < 250000000ull) { int r = last_crit; pthread_mutex_unlock(&mu); return r; }
+    last_ns = now;
+    int crit = 0, fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char b[2048]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+        if (n > 0) {
+            b[n] = 0;
+            uint64_t avail = gb_meminfo_kb(b, "MemAvailable:") << 10;
+            uint64_t stot = gb_meminfo_kb(b, "SwapTotal:") << 10, sfree = gb_meminfo_kb(b, "SwapFree:") << 10;
+            crit = (avail > 0 && avail < (512ull << 20)) || (stot > 0 && sfree < stot / 8);
+        }
+    }
+    last_crit = crit;
+    pthread_mutex_unlock(&mu);
+    return crit;
+}
+static uint64_t gb_budget_ns(void) {
+    int ms = VKA_ENV("DM_VK_GIVEBACK_MS", 3);
+    return ms > 0 ? (uint64_t)ms * 1000000ull : 0;
+}
+static int gb_has_budget_locked(uint64_t budget_ns, uint64_t frame) {   // under g_pendmu
+    if (frame != g_gb_frame) { g_gb_frame = frame; g_gb_frame_ns = 0; }
+    return g_gb_frame_ns < budget_ns;
+}
+static void gb_charge_locked(uint64_t frame, uint64_t dt) {   // under g_pendmu
+    if (frame != g_gb_frame) { g_gb_frame = frame; g_gb_frame_ns = dt; }
+    else g_gb_frame_ns += dt;
+}
+static void gb_defer_locked(const seg_t *s, uint64_t fence, uint64_t frame) {   // under g_pendmu; range already in g_pend
+    if (g_ndq == g_dqcap) { g_dqcap = g_dqcap ? 2 * g_dqcap : 16; g_dq = realloc(g_dq, (size_t)g_dqcap * sizeof *g_dq); }
+    g_dq[g_ndq++] = (gb_item){*s, fence, frame};
+    atomic_store_explicit(&g_dq_n, g_ndq, memory_order_release);
+}
+static void dq_drain_overlap(uintptr_t lo, uintptr_t hi) {
+    if (!atomic_load_explicit(&g_dq_n, memory_order_acquire)) return;
+    segvec ov = {0};
+    pthread_mutex_lock(&g_pendmu);
+    for (int i = 0; i < g_ndq;) {
+        if (g_dq[i].s.lo < hi && lo < g_dq[i].s.hi) {
+            if (ov.n == ov.cap) { ov.cap = ov.cap ? 2 * ov.cap : 8; ov.s = realloc(ov.s, (size_t)ov.cap * sizeof *ov.s); }
+            ov.s[ov.n++] = g_dq[i].s;
+            memmove(&g_dq[i], &g_dq[i + 1], (size_t)(g_ndq - i - 1) * sizeof *g_dq);
+            g_ndq--;
+        } else i++;
+    }
+    atomic_store_explicit(&g_dq_n, g_ndq, memory_order_release);
+    pthread_mutex_unlock(&g_pendmu);
+    for (int i = 0; i < ov.n; i++) {
+        uint64_t t0 = mono_ns();
+        unplace(&ov.s[i]); pend_done(ov.s[i].lo, ov.s[i].hi);
+        atomic_fetch_add(&g_give_ns, mono_ns() - t0);
+    }
+    free(ov.s);
+}
+void vka_mem_giveback_step(void) {
+    if (!atomic_load_explicit(&g_dq_n, memory_order_acquire)) return;
+    uint64_t budget_ns = gb_budget_ns(), cur_frame = vka_frame();
+    int crit = !budget_ns || giveback_critical_ram();
+    for (;;) {
+        gb_item it = {0}; int found = 0;
+        pthread_mutex_lock(&g_pendmu);
+        if (crit || gb_has_budget_locked(budget_ns, cur_frame)) {
+            uint64_t done = vka_done(); int hung = vka_hung();
+            for (int i = 0; i < g_ndq; i++) {
+                if (crit || hung || done >= g_dq[i].fence || cur_frame >= g_dq[i].frame + 120) {
+                    it = g_dq[i];
+                    memmove(&g_dq[i], &g_dq[i + 1], (size_t)(g_ndq - i - 1) * sizeof *g_dq);
+                    g_ndq--;
+                    atomic_store_explicit(&g_dq_n, g_ndq, memory_order_release);
+                    found = 1; break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_pendmu);
+        if (!found) break;
+        uint64_t t0 = mono_ns();
+        unplace(&it.s); pend_done(it.s.lo, it.s.hi);
+        uint64_t dt = mono_ns() - t0;
+        atomic_fetch_add(&g_give_ns, dt);
+        pthread_mutex_lock(&g_pendmu); gb_charge_locked(cur_frame, dt); pthread_mutex_unlock(&g_pendmu);
+    }
+}
+
 // The segments one pool holds references on (by start)
 typedef struct { uintptr_t *lo; int n, cap; } seglist;
 static void sl_add(seglist *l, uintptr_t lo) { if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 2; l->lo = realloc(l->lo, (size_t)l->cap * sizeof *l->lo); } l->lo[l->n++] = lo; }
@@ -722,6 +828,8 @@ int vka_mem_release(uintptr_t lo, uintptr_t hi) {
     }
     pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
     unplace_all(&v);
+    dq_drain_overlap(lo, hi);
+    pthread_mutex_lock(&g_pendmu); while (pend_overlaps(lo, hi)) pthread_cond_wait(&g_pendcv, &g_pendmu); pthread_mutex_unlock(&g_pendmu);
     lazy_release_note(lo, hi);   // pools not placed yet (DM_VK_PLACE_LAZY) over the range: their storage leaves the guest too
     fb_gone(lo, hi, 0);          // file-backed pieces there: dropped (the host maps fresh pages over the range next)
     return 0;
@@ -1258,8 +1366,29 @@ void mtl_pool_del(const void *mem) {
     if (!e.segs.n) { free(e.segs.lo); fb_gone((uintptr_t)mem, (uintptr_t)mem + e.size, 1); return; }
     segvec v = {0}; uint64_t t0 = mono_ns();
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw); uncover(&e.segs, &v); pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
-    unplace_all(&v);
-    atomic_fetch_add(&g_give_ns, mono_ns() - t0);
+    uint64_t budget_ns = gb_budget_ns();
+    if (!budget_ns || giveback_critical_ram()) {
+        unplace_all(&v);
+        atomic_fetch_add(&g_give_ns, mono_ns() - t0);
+    } else {
+        uint64_t cur_frame = vka_frame(), fence = vka_fence_last();
+        for (int i = 0; i < v.n; i++) {
+            pthread_mutex_lock(&g_pendmu);
+            int run = (vka_done() >= fence || vka_hung()) && gb_has_budget_locked(budget_ns, cur_frame);
+            if (!run) {
+                for (; i < v.n; i++) gb_defer_locked(&v.s[i], fence, cur_frame);
+                pthread_mutex_unlock(&g_pendmu);
+                break;
+            }
+            pthread_mutex_unlock(&g_pendmu);
+            uint64_t st0 = mono_ns();
+            unplace(&v.s[i]); pend_done(v.s[i].lo, v.s[i].hi);
+            uint64_t dt = mono_ns() - st0;
+            atomic_fetch_add(&g_give_ns, dt);
+            pthread_mutex_lock(&g_pendmu); gb_charge_locked(cur_frame, dt); pthread_mutex_unlock(&g_pendmu);
+        }
+        free(v.s);
+    }
     fb_gone((uintptr_t)mem, (uintptr_t)mem + e.size, 1);
 }
 // The live memory pools (the frame capture's regions, vka_capture.c): at most max of them, the count returned
@@ -1780,9 +1909,11 @@ static void fb_drop(const vkfb_piece *cut, int i, int k, int rel) {
     if (later || vkfb_tab_uses(&g_fb, fd)) fbw_punch(fd, cut[i].off, cut[i].hi - cut[i].lo);
     else if (!rel || !fb_rel_add(fd)) { fb_file_del(fd); fbw_close(fd); }
 }
-// (caller holds g_pl and g_fbmu) why a pool stays as it is: 1 placed memory already, 2 a file-backed piece there; 0 it can move
+// (caller holds g_pl and g_fbmu) why a pool stays as it is: 1 placed memory already (or pending give-back), 2 a file-backed piece there; 0 it can move
 static int fb_stays(uintptr_t lo, uintptr_t hi) {
     int si = sg_find(hi - 1); if (si >= 0 && g_sg[si].hi > lo) return 1;   // (the last segment starting below hi: segments are disjoint and sorted)
+    pthread_mutex_lock(&g_pendmu); int pend = pend_overlaps(lo, hi); pthread_mutex_unlock(&g_pendmu);
+    if (pend) return 1;
     for (int i = 0; i < g_fb.n; i++) if (g_fb.p[i].lo < hi && lo < g_fb.p[i].hi) return 2;
     return 0;
 }

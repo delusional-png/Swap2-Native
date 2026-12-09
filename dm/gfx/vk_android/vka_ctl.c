@@ -207,24 +207,37 @@ static void *memory_census_main(void *arg) {
         if (++since < seconds && !moved) continue;
         since = 0; rss_logged = rss_now;
         if (first) { first = 0; census_system(); }
-        char mem[2048], roll[4096]; census_read("/proc/meminfo", mem, sizeof mem);
-        // (the rollup walks every mapping and its page tables under the process's mmap lock, which the game's threads need for mprotect and page faults: timed, since a slow
-        // read here would be a hitch every DM_VK_MEM_CENSUS_S seconds)
-        struct timespec r0, r1; clock_gettime(CLOCK_MONOTONIC, &r0); census_read("/proc/self/smaps_rollup", roll, sizeof roll); clock_gettime(CLOCK_MONOTONIC, &r1);
-        double roll_ms = (r1.tv_sec - r0.tv_sec) * 1e3 + (r1.tv_nsec - r0.tv_nsec) / 1e6;
+        int use_rollup = VKA_ENV("DM_VK_MEM_CENSUS_ROLLUP", 0) != 0;
+        char mem[2048], roll[4096]; roll[0] = 0; double roll_ms = 0;
+        census_read("/proc/meminfo", mem, sizeof mem);
+        if (use_rollup) {
+            // (the rollup walks every mapping and its page tables under the process's mmap lock, which the game's threads need for mprotect and page faults: opt-in via
+            // DM_VK_MEM_CENSUS_ROLLUP=1 so gameplay does not stall every DM_VK_MEM_CENSUS_S seconds)
+            struct timespec r0, r1; clock_gettime(CLOCK_MONOTONIC, &r0); census_read("/proc/self/smaps_rollup", roll, sizeof roll); clock_gettime(CLOCK_MONOTONIC, &r1);
+            roll_ms = (r1.tv_sec - r0.tv_sec) * 1e3 + (r1.tv_nsec - r0.tv_nsec) / 1e6;
+        }
         struct timespec at; clock_gettime(CLOCK_MONOTONIC, &at);
         int images = 0, active = 0, queued = 0; uint64_t gpu = 0;
         uint64_t bytes = vka_tex_mem(&images, &gpu), pending = vka_tex_retired_bytes();
         uint32_t blocks = 0; uint64_t staging = vka_scratch_bytes(&blocks);
         vka_pso_work_stats(&active, &queued);
         struct rusage usage = {0}; getrusage(RUSAGE_SELF, &usage);
-        VLOG("memory census t=%lld: RSS %.0f MiB, resident PSS %.0f MiB, swap PSS %.0f MiB (rollup %s in %.1f ms); available %.0f MiB; renderer accounting images %.0f MiB (%d, GPU-written %.0f, pending %.0f), pools %.0f, staging %.0f (%u blocks); compiler %d active/%d queued; major faults %ld",
-             (long long)at.tv_sec, census_value(roll, "Rss:") / 1024.0, census_value(roll, "Pss:") / 1024.0, census_value(roll, "SwapPss:") / 1024.0, roll[0] ? "read" : "unavailable", roll_ms,
-             census_value(mem, "MemAvailable:") / 1024.0, bytes / 1048576.0, images, gpu / 1048576.0, pending / 1048576.0, vka_mem_placed_nolock() / 1048576.0, staging / 1048576.0, blocks, active, queued, usage.ru_majflt);
-        VLOG("memory census kinds%s: this process anonymous %.0f MiB, file %.0f MiB, shared memory %.0f MiB (PSS), anonymous huge pages %.0f MiB, swapped %.0f MiB; the system: total %.0f MiB, free %.0f MiB, file cache %.0f MiB, swap %.0f of %.0f MiB free",
-             moved ? " (the resident set moved 256 MiB)" : "", census_value(roll, "Pss_Anon:") / 1024.0, census_value(roll, "Pss_File:") / 1024.0, census_value(roll, "Pss_Shmem:") / 1024.0,
-             census_value(roll, "AnonHugePages:") / 1024.0, census_value(roll, "Swap:") / 1024.0, census_value(mem, "MemTotal:") / 1024.0, census_value(mem, "MemFree:") / 1024.0,
-             census_value(mem, "Cached:") / 1024.0, census_value(mem, "SwapFree:") / 1024.0, census_value(mem, "SwapTotal:") / 1024.0);
+        if (use_rollup) {
+            VLOG("memory census t=%lld: RSS %.0f MiB, resident PSS %.0f MiB, swap PSS %.0f MiB (rollup %s in %.1f ms); available %.0f MiB; renderer accounting images %.0f MiB (%d, GPU-written %.0f, pending %.0f), pools %.0f, staging %.0f (%u blocks); compiler %d active/%d queued; major faults %ld",
+                 (long long)at.tv_sec, census_value(roll, "Rss:") / 1024.0, census_value(roll, "Pss:") / 1024.0, census_value(roll, "SwapPss:") / 1024.0, roll[0] ? "read" : "unavailable", roll_ms,
+                 census_value(mem, "MemAvailable:") / 1024.0, bytes / 1048576.0, images, gpu / 1048576.0, pending / 1048576.0, vka_mem_placed_nolock() / 1048576.0, staging / 1048576.0, blocks, active, queued, usage.ru_majflt);
+            VLOG("memory census kinds%s: this process anonymous %.0f MiB, file %.0f MiB, shared memory %.0f MiB (PSS), anonymous huge pages %.0f MiB, swapped %.0f MiB; the system: total %.0f MiB, free %.0f MiB, file cache %.0f MiB, swap %.0f of %.0f MiB free",
+                 moved ? " (the resident set moved 256 MiB)" : "", census_value(roll, "Pss_Anon:") / 1024.0, census_value(roll, "Pss_File:") / 1024.0, census_value(roll, "Pss_Shmem:") / 1024.0,
+                 census_value(roll, "AnonHugePages:") / 1024.0, census_value(roll, "Swap:") / 1024.0, census_value(mem, "MemTotal:") / 1024.0, census_value(mem, "MemFree:") / 1024.0,
+                 census_value(mem, "Cached:") / 1024.0, census_value(mem, "SwapFree:") / 1024.0, census_value(mem, "SwapTotal:") / 1024.0);
+        } else {
+            VLOG("memory census t=%lld: RSS %.0f MiB (statm; rollup skipped, DM_VK_MEM_CENSUS_ROLLUP=1 to enable); available %.0f MiB; renderer accounting images %.0f MiB (%d, GPU-written %.0f, pending %.0f), pools %.0f, staging %.0f (%u blocks); compiler %d active/%d queued; major faults %ld",
+                 (long long)at.tv_sec, rss_now / 1024.0,
+                 census_value(mem, "MemAvailable:") / 1024.0, bytes / 1048576.0, images, gpu / 1048576.0, pending / 1048576.0, vka_mem_placed_nolock() / 1048576.0, staging / 1048576.0, blocks, active, queued, usage.ru_majflt);
+            VLOG("memory census kinds%s: the system: total %.0f MiB, free %.0f MiB, file cache %.0f MiB, swap %.0f of %.0f MiB free",
+                 moved ? " (the resident set moved 256 MiB)" : "", census_value(mem, "MemTotal:") / 1024.0, census_value(mem, "MemFree:") / 1024.0,
+                 census_value(mem, "Cached:") / 1024.0, census_value(mem, "SwapFree:") / 1024.0, census_value(mem, "SwapTotal:") / 1024.0);
+        }
         char detail[700]; vka_imem_stats(detail, sizeof detail); VLOG("memory census allocator: %s", detail);
     }
     return NULL;
@@ -247,6 +260,7 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
     { void vka_mem_cohere(void); vka_mem_cohere(); }
     { void vka_img_stat_diag(void); vka_img_stat_diag(); }
     { void vka_texstat_flush(void); vka_texstat_flush(); }
+    { void vka_mem_giveback_step(void); vka_mem_giveback_step(); }
 }
 
 // ---------- Screenshot ----------

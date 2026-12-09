@@ -47,6 +47,30 @@ int main(void) {
     m = vka_aff_compute(NULL, 4);
     CHECK(m.replay == 0 && m.enc == 0 && m.little == 0, "NULL: want 0, got %#x/%#x/%#x", m.replay, m.enc, m.little);
 
+    // Thermal throttling on SD8G3: prime core capped at 1363 MHz < big 1401 MHz (little 1804 MHz) -> widen to mid|prime (0xfc)
+    vka_aff_masks sd = vka_aff_compute(sd8g3, 8);
+    int thr = 0;
+    long sd8g3_red[8] = {1804800, 1804800, 1401600, 1401600, 1401600, 1401600, 1401600, 1363200};
+    uint32_t rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_red, 8, 0, &thr);
+    CHECK(thr == 1 && rm == 0xfcu, "SD8G3 red throttle: want thr=1 mask 0xfc, got thr=%d mask %#x", thr, rm);
+
+    // Prime capped below 75% of cpuinfo_max_freq even if >= mid -> widen to 0xfc
+    long sd8g3_70pct[8] = {1804800, 1804800, 2000000, 2000000, 2000000, 2000000, 2000000, 2200000};
+    rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_70pct, 8, 0, &thr);
+    CHECK(thr == 1 && rm == 0xfcu, "SD8G3 <75%% cap: want thr=1 mask 0xfc, got thr=%d mask %#x", thr, rm);
+
+    // Hysteresis band (between 75% and 85% of 3302400: 2600000): keeps prior state
+    long sd8g3_hyst[8] = {2265600, 2265600, 2400000, 2400000, 2400000, 2400000, 2400000, 2600000};
+    rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_hyst, 8, 0, &thr);
+    CHECK(thr == 0 && rm == 0x80u, "SD8G3 hyst from cool: want thr=0 mask 0x80, got thr=%d mask %#x", thr, rm);
+    rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_hyst, 8, 1, &thr);
+    CHECK(thr == 1 && rm == 0xfcu, "SD8G3 hyst from throttled: want thr=1 mask 0xfc, got thr=%d mask %#x", thr, rm);
+
+    // Recovery (>= 85% of 3302400 and >= mid): returns to 0x80
+    long sd8g3_cool[8] = {2265600, 2265600, 2800000, 2800000, 2800000, 2800000, 2800000, 3100000};
+    rm = vka_aff_replay_for_caps(&sd, sd8g3, sd8g3_cool, 8, 1, &thr);
+    CHECK(thr == 0 && rm == 0x80u, "SD8G3 recovered: want thr=0 mask 0x80, got thr=%d mask %#x", thr, rm);
+
     printf("t_android_aff: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

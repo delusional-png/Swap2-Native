@@ -66,9 +66,10 @@ static int aff_set(pid_t tid, unsigned mask) {
 }
 static void aff_check(void) {
     static unsigned r_was, a_was, auto_cur;
-    static int auto_done, topo_read, prime_on, below_cnt;
+    static int auto_done, topo_read, prime_on, below_cnt, ncpu, throttled, cool_cnt;
+    static long info_khz[32];
     static vka_aff_masks topo;
-    static uint64_t last_f, prev_cpu;
+    static uint64_t last_f, prev_cpu, last_cap_ns;
     static double cpu_win[30]; static int cpu_n, cpu_i;
     unsigned r = (unsigned)VKA_ENV("DM_VK_AFF_REPLAY", 0), a = (unsigned)VKA_ENV("DM_VK_AFF_ALL", 0);
     int auto_on = VKA_ENV("DM_VK_AFF_AUTO", 1);
@@ -79,14 +80,31 @@ static void aff_check(void) {
     if (r != r_was) { r_was = r; if (r) { aff_set(0, r); VLOG("DM_VK_AFF_REPLAY=%#x", r); } }
     if (!a && !r && auto_on) {
         if (!auto_done) {
-            if (!topo_read) { topo = vka_aff_topology(); topo_read = 1; }
-            uint32_t init_mask = (mid_first && topo.mid && topo.prime) ? topo.mid : topo.replay;
+            if (!topo_read) { ncpu = vka_aff_read_sysfs("cpuinfo_max_freq", info_khz, 32); topo = ncpu > 0 ? vka_aff_compute(info_khz, ncpu) : (vka_aff_masks){0}; topo_read = 1; }
+            uint32_t init_mask = (mid_first && topo.mid && topo.prime) ? topo.mid : vka_aff_current_replay(&topo, info_khz, ncpu, throttled, &throttled);
             if (!init_mask) {
                 auto_done = 1;
             } else if (aff_set(0, init_mask) == 0) {
-                auto_done = 1; auto_cur = init_mask;
-                VLOG("DM_VK_AFF_AUTO: replay thread pinned to CPU mask %#x (mid %#x, prime %#x, little %#x)",
-                     init_mask, topo.mid, topo.prime, topo.little);
+                auto_done = 1; auto_cur = init_mask; last_cap_ns = wns();
+                VLOG("DM_VK_AFF_AUTO: replay thread pinned to CPU mask %#x (mid %#x, prime %#x, little %#x%s)",
+                     init_mask, topo.mid, topo.prime, topo.little, throttled ? ", prime throttled" : "");
+            }
+        } else if (!mid_first && topo.mid && topo.prime) {
+            uint64_t now = wns();
+            if (now - last_cap_ns >= 2000000000ull) {
+                last_cap_ns = now;
+                int new_thr = throttled;
+                uint32_t want = vka_aff_current_replay(&topo, info_khz, ncpu, throttled, &new_thr);
+                if (new_thr) {
+                    cool_cnt = 0; throttled = 1;
+                } else if (throttled) {
+                    if (++cool_cnt < 2) want = auto_cur;
+                    else { throttled = 0; cool_cnt = 0; }
+                }
+                if (want && want != auto_cur && aff_set(0, want) == 0) {
+                    auto_cur = want;
+                    VLOG("DM_VK_AFF_AUTO: replay thread mask -> %#x (%s)", want, throttled ? "prime core throttled, widened to mid|prime" : "prime core recovered");
+                }
             }
         }
         // Opt-in mid-first mode (DM_VK_AFF_MID_FIRST=1): on 3-cluster SoCs start replay on mid, expand to mid | prime

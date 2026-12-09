@@ -25,6 +25,7 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -74,6 +75,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Ui.immersive(this);
         // This game's own host (libnxhost_<title ID>.so, with its profile compiled in): a game this APK has no profile for gets a sentence, not a crash
         String id = String.valueOf(getIntent().getStringExtra("title_id"));
@@ -475,9 +477,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             // every link failed there and no game saw its DLC (docs/reference/packing.md "DLC links in shared storage"). Their targets stay where they are
             File aoc = aocLinks(mkdirs(new File(getFilesDir(), "aoc/" + id)), game, pack, nupFd);
             Pack.removeDir(new File(files, "aoc/" + id));   // the folder earlier builds used (empty, or links on a device that took them)
-            log = new File(LogProvider.dir(this), id + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".log");
-            pruneLogs(id);
-            ExitWatch.log(log);
             List<String> env = new ArrayList<>(List.of(
                     "DM_ROMFS=" + romfs, "DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "DM_AOC_DIR=" + aoc,
                     "HOME=" + files, "TMPDIR=" + getCacheDir(), "DM_BUILD_COMMIT=" + BuildConfig.NX_COMMIT,
@@ -560,6 +559,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 env.add("DM_VK_MEM_CENSUS_S=5");
                 env.add("DM_VK_PLACED_KILLS=0");   // a run of the diagnosis is what it says it is: no switch to the alias by itself, and its deaths are not counted (vka_placedkill.h)
             }
+            String driverTag = LogMirror.driverTag(env);
+            log = new File(LogProvider.dir(this), id + "-" + driverTag + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".log");
+            pruneLogs(id);
+            ExitWatch.log(log);
             Fsr.started(this, env);   // the FSR values this run starts with (env.txt and env-<id>.txt win), which the in-game panel shows
             String testCrash = null;
             for (String kv : env) {
@@ -612,6 +615,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             ui.postDelayed(this::tail, 500);
             ui.postDelayed(this::fpsTick, 500);
             ui.postDelayed(this::curtainPoll, CURTAIN_POLL_MS);
+            ui.postDelayed(mirrorTick, 3000);
         } catch (IOException | RuntimeException e) {
             fail(String.valueOf(e.getMessage()));
         }
@@ -659,6 +663,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private void end() {
         ExitWatch.stopped();
+        if (log != null) LogMirror.syncBlocking(this, log, 400);
         backToFrontend();
         finish();
         // On its own handler: onDestroy clears ui's callbacks
@@ -674,6 +679,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * The game itself is left as it is: onStop has suspended it
      */
     @Override protected void onDestroy() {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (log != null) LogMirror.syncAsync(this, log);
         TextInput.gone(this);
         ui.removeCallbacksAndMessages(null);
         if (inputManager != null) inputManager.unregisterInputDeviceListener(this);
@@ -823,7 +830,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return out;
     }
 
-    /** The newest KEEP_LOGS logs of this game are kept (each game's logs are <title ID>-<time>.log: one game's runs never push another's out) */
+    private static final long MIRROR_INTERVAL_MS = 15_000;
+    private final Runnable mirrorTick = new Runnable() {
+        @Override public void run() {
+            if (log != null && !stopped) LogMirror.syncAsync(GameActivity.this, log);
+            if (log != null && !isFinishing() && !isDestroyed()) ui.postDelayed(this, MIRROR_INTERVAL_MS);
+        }
+    };
+
+    /** The newest KEEP_LOGS logs of this game are kept (each game's logs are <title ID>-<driver>-<time>.log: one game's runs never push another's out) */
     private void pruneLogs(String id) {
         File[] logs = LogProvider.dir(this).listFiles((d, n) -> n.startsWith(id + "-") && n.endsWith(".log"));
         if (logs == null || logs.length < KEEP_LOGS) return;
@@ -984,6 +999,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override protected void onResume() {
         super.onResume();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Ui.immersive(this);
         resumedNow = true;   // also before the start: the readiness check can start the game after the first onResume (hostSetup then asks for the keep-alive)
         if (!started) return;
@@ -997,11 +1013,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean resumedNow;
     @Override protected void onPause() {
         resumedNow = false;
+        if (log != null) LogMirror.syncAsync(this, log);
         if (controls != null) controls.cancelInput();
         if (started) { Native.motionStop(); Native.lifecycle(0); }
         super.onPause();
     }
     @Override protected void onStop() {
+        if (log != null) LogMirror.syncAsync(this, log);
         if (started) { stopped = true; if (!isChangingConfigurations()) hostInBackground = true; Native.lifecycle(1); }
         super.onStop();
     }

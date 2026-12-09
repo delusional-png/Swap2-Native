@@ -51,22 +51,66 @@ static inline vka_aff_masks vka_aff_compute(const long *khz, int n) {
     return r;
 }
 
-// Reads /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq and returns computed affinity masks.
-static inline vka_aff_masks vka_aff_topology(void) {
-    long khz[32] = {0};
+// Reads /sys/devices/system/cpu/cpu*/cpufreq/<attr> into khz[0..max_cpus-1] and returns CPU count.
+static inline int vka_aff_read_sysfs(const char *attr, long *khz, int max_cpus) {
+    if (!attr || !khz || max_cpus <= 0) return 0;
     long n = sysconf(_SC_NPROCESSORS_CONF);
-    if (n <= 0) return (vka_aff_masks){0};
+    if (n <= 0) return 0;
+    if (n > max_cpus) n = max_cpus;
     if (n > 32) n = 32;
     for (long c = 0; c < n; c++) {
+        khz[c] = 0;
         char p[96];
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/%s", c, attr);
         FILE *f = fopen(p, "r");
         if (f) {
             if (fscanf(f, "%ld", &khz[c]) != 1) khz[c] = 0;
             fclose(f);
         }
     }
-    return vka_aff_compute(khz, (int)n);
+    return (int)n;
+}
+
+// Reads /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq and returns computed affinity masks.
+static inline vka_aff_masks vka_aff_topology(void) {
+    long khz[32] = {0};
+    int n = vka_aff_read_sysfs("cpuinfo_max_freq", khz, 32);
+    return n > 0 ? vka_aff_compute(khz, n) : (vka_aff_masks){0};
+}
+
+// Returns 1 when the prime cluster is thermally choked (prime scaling_max_freq < mid scaling_max_freq,
+// or prime capped below 75% of its cpuinfo_max_freq, with 85% hysteresis for recovery).
+static inline int vka_aff_prime_throttled(const vka_aff_masks *m, const long *info_khz, const long *cur_khz, int n, int was_throttled) {
+    if (!m || !m->mid || !m->prime || !info_khz || !cur_khz || n <= 0) return 0;
+    if (n > 32) n = 32;
+    long prime_info = 0, prime_cap = 0, mid_cap = 0;
+    for (int c = 0; c < n; c++) {
+        uint32_t bit = 1u << c;
+        if (m->prime & bit) {
+            if (info_khz[c] > prime_info) prime_info = info_khz[c];
+            if (cur_khz[c] > prime_cap) prime_cap = cur_khz[c];
+        } else if (m->mid & bit) {
+            if (cur_khz[c] > mid_cap) mid_cap = cur_khz[c];
+        }
+    }
+    if (prime_cap <= 0) return was_throttled;
+    if (mid_cap > 0 && prime_cap < mid_cap) return 1;
+    if (prime_info > 0 && prime_cap * 100 < prime_info * 75) return 1;
+    if (was_throttled && prime_info > 0 && prime_cap * 100 < prime_info * 85) return 1;
+    return 0;
+}
+
+// Returns the replay affinity mask for the current cpufreq caps, widening to mid|prime (fast) when prime is throttled.
+static inline uint32_t vka_aff_replay_for_caps(const vka_aff_masks *m, const long *info_khz, const long *cur_khz, int n, int was_throttled, int *out_throttled) {
+    int thr = vka_aff_prime_throttled(m, info_khz, cur_khz, n, was_throttled);
+    if (out_throttled) *out_throttled = thr;
+    return (thr && m && m->fast) ? m->fast : (m ? m->replay : 0);
+}
+
+static inline uint32_t vka_aff_current_replay(const vka_aff_masks *m, const long *info_khz, int n, int was_throttled, int *out_throttled) {
+    long cur[32] = {0};
+    int k = vka_aff_read_sysfs("scaling_max_freq", cur, 32);
+    return vka_aff_replay_for_caps(m, info_khz, cur, k < n ? k : n, was_throttled, out_throttled);
 }
 
 #if defined(__ANDROID__)
