@@ -756,6 +756,84 @@ int vka_shader_img_retyped(vka_shader *s, const vka_imgrt *rt) {
     VkShaderModule m = vka_shader_img_module(s, rt);   // (a fallback is the unretyped module of its variant, made before it: no new module made here)
     return m && m != s->mods[DMSH_VK_MOD_BASE] && m != s->mods[DMSH_VK_MOD_SHUFFLE_LDS];
 }
+struct vka_texmod { struct vka_texmod *next; int var, slot, gs_fx, ok; uint32_t fu, fsm, vu, vs; uint64_t tu, ts; VkShaderModule mod; };
+static struct vka_texmod *texmod_obtain(vka_shader *s, int variant, uint32_t fu, uint32_t fsm, uint32_t vu, uint32_t vs, int gs_fx, uint64_t tu, uint64_t ts, int slot) {
+    pthread_mutex_lock(&g_mu);
+    for (struct vka_texmod *v = s->texm; v; v = v->next)
+        if (v->var == variant && v->slot == slot && v->gs_fx == gs_fx && v->fu == fu && v->fsm == fsm && v->vu == vu && v->vs == vs && v->tu == tu && v->ts == ts) {
+            pthread_mutex_unlock(&g_mu); return v;
+        }
+    pthread_mutex_unlock(&g_mu);
+    VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0, ok = 0;
+    vka_spv_imgsel sel[16]; int n = 0;
+    uint64_t both = tu | ts;
+    for (uint32_t bit = 0; bit < DMSH_VK_STAGE_BINDINGS && both; bit++) {
+        uint64_t bm = 1ull << bit;
+        if (!(both & bm)) continue;
+        if (n == 16) { snprintf(err, sizeof err, "more than 16 retyped bindings in stage slot %d", slot); n = -1; break; }
+        sel[n++] = (vka_spv_imgsel){0, (uint32_t)slot * DMSH_VK_STAGE_BINDINGS + bit, (uint8_t)((tu & bm) ? 1 : 2), 0};
+    }
+    int base_var = variant == VKA_FS_RETYPE ? DMSH_VK_MOD_BASE : variant;
+    const dmsh_vk_module *m = n > 0 ? vka_shlib_module(s->lib, s->e, base_var) : NULL;
+    size_t nb = 0; uint32_t *w = m ? vka_shlib_spirv(s->lib, m, &nb, err, sizeof err) : NULL;
+    if (w) {
+        mesh_fragment(s->e, w, &nb);
+        int stage = s->e->stage;
+        if (s->e->flags & DMSH_VK_F_SUBGROUP) { single_lane(s->key, stage, &w, &nb); shuffle_halves(s->key, stage, &w, &nb); quad_shuffle(s->key, stage, &w, &nb); }
+        gs_fill(s->key, stage, &w, &nb);
+        if (gs_fx) {
+            size_t cn = 0; uint32_t *co = NULL;
+            if (vka_spv_gs_claim(w, nb / 4, VKA_GS_CLAIM_BINDING, &co, &cn, err, sizeof err) > 0 && co) { free(w); w = co; nb = cn * 4; }
+        }
+        if (vu | vs) {
+            size_t vn = 0; uint32_t *vo = vka_spv_vin_retype(w, nb / 4, vu, vs, &vn, err, sizeof err);
+            if (vo) { free(w); w = vo; nb = vn * 4; } else { free(w); w = NULL; }
+        }
+        if (w && variant == VKA_FS_RETYPE && (fu | fsm)) {
+            size_t fn = 0; uint32_t *fo = vka_spv_fout_retype(w, nb / 4, fu, fsm, &fn, err, sizeof err);
+            if (fo) { free(w); w = fo; nb = fn * 4; } else { free(w); w = NULL; }
+        }
+    }
+    size_t on = 0; uint32_t *o = w ? vka_spv_img_retype(w, nb / 4, sel, n, &on, err, sizeof err) : NULL;
+    if (o) {
+        size_t ob = on * 4;
+        gm_page(s->key, &o, &ob);
+        loop_guard(s->key, s->e->stage, &o, &ob);
+        VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ob, .pCode = o};
+        VkResult r = lib_csm(&ci, &mod);
+        if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else { own = 1; ok = 1; }
+    }
+    free(w); free(o);
+    char q[160]; size_t qn = 0; q[0] = 0;
+    for (int k = 0; k < n && qn < sizeof q; k++) qn += (size_t)snprintf(q + qn, sizeof q - qn, "%s%u %s", k ? ", " : "", sel[k].binding, sel[k].cls == 1 ? "uint" : "sint");
+    if (!mod) {
+        static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("shader %016llx (stage %d): graphics images at bindings %s not retyped: %s; they read as unbound", (unsigned long long)s->key, s->e->stage, q, err);
+        mod = (vu | vs) ? vka_shader_vin_module(s, vu, vs) : gs_fx ? vka_shader_gs_module(s)
+            : variant == VKA_FS_RETYPE ? ((fu | fsm) ? vka_shader_fout_module(s, fu, fsm) : vka_shader_module(s, DMSH_VK_MOD_BASE))
+            : vka_shader_module(s, variant);
+    } else {
+        static _Atomic int k; if (atomic_fetch_add(&k, 1) < 16) VLOG("shader %016llx (stage %d): graphics images at bindings %s retyped for their integer textures", (unsigned long long)s->key, s->e->stage, q);
+    }
+    pthread_mutex_lock(&g_mu);
+    for (struct vka_texmod *x = s->texm; x; x = x->next)
+        if (x->var == variant && x->slot == slot && x->gs_fx == gs_fx && x->fu == fu && x->fsm == fsm && x->vu == vu && x->vs == vs && x->tu == tu && x->ts == ts) {
+            pthread_mutex_unlock(&g_mu);
+            if (own && mod != x->mod) vk.vkDestroyShaderModule(V.dev, mod, NULL);
+            return x;
+        }
+    struct vka_texmod *v = malloc(sizeof *v);
+    if (v) { *v = (struct vka_texmod){s->texm, variant, slot, gs_fx, ok, fu, fsm, vu, vs, tu, ts, mod}; s->texm = v; }
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+VkShaderModule vka_shader_tex_module(vka_shader *s, int variant, uint32_t fu, uint32_t fsm, uint32_t vu, uint32_t vs, int gs_fx, uint64_t tex_u, uint64_t tex_s, int slot) {
+    struct vka_texmod *v = texmod_obtain(s, variant, fu, fsm, vu, vs, gs_fx, tex_u, tex_s, slot);
+    return v ? v->mod : VK_NULL_HANDLE;
+}
+int vka_shader_tex_retyped(vka_shader *s, int variant, uint32_t fu, uint32_t fsm, uint32_t vu, uint32_t vs, int gs_fx, uint64_t tex_u, uint64_t tex_s, int slot) {
+    struct vka_texmod *v = texmod_obtain(s, variant, fu, fsm, vu, vs, gs_fx, tex_u, tex_s, slot);
+    return v ? v->ok : 0;
+}
 vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
     pthread_mutex_lock(&g_mu);
     shent *h = sh_find(key, L);

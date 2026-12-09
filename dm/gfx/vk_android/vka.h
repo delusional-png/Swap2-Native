@@ -444,6 +444,7 @@ VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage
 void vka_tex_id_desc(int id, char *b, size_t n);   // texture ID id described for a [RED] line
 void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n);   // the open pass's attachments and their levels (n 0: none; ims NULL: no pass open), for vka_tex_id_view
 int vka_tex_id_in_pass(int id);   // texture ID id's image is an attachment of the open pass (vka_tex_feedback's set), may share memory with one, or is not known
+int vka_tex_id_in_pass_exact(int id);   // exact range check (DM_VK_RP_EXACT_ALIAS): disjoint only when backing [addr, addr + size) is known, non-virtual, and disjoint
 int vka_tex_id_buffer(int id, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // a buffer texture's storage, bytes and texel buffer format; 0 = not a buffer texture (or no format)
 // Buffer textures read through sampled-image bindings (vka_tbuf.c): an image of 16384-texel rows (a 1D image for a 1D binding) in format f, copied from the guest memory
 int vka_tex_id_is_buffer(int id);                                                // its last registration was a buffer texture (vka_tex.c; no lock)
@@ -494,6 +495,7 @@ typedef struct vka_shader {
     struct vka_vinmod *vin;             // vertex modules with integer-fed inputs retyped, by masks (vka_shader_vin_module)
     struct vka_vinmod *fout;            // pixel modules with float outputs retyped for integer targets, by masks (vka_shader_fout_module)
     struct vka_imgmod *imgm;            // modules with storage and sampled images retyped for integer textures, by vka_imgrt (vka_shader_img_module)
+    struct vka_texmod *texm;            // graphics modules with sampled/storage images retyped for integer textures, by tex_u/tex_s (vka_shader_tex_module)
     vka_span c1; VkDeviceSize c1_len;   // the c1 bytes in static memory (none when c1_len is 0)
     int bad;                            // refused: no module, an unknown binding, an NV-only capability (logged once with its key)
     int gs_fx;                          // a geometry shader's memory writes (vka_spv_gs_claim): above 0, its draws bind a claim buffer at VKA_GS_CLAIM_BINDING
@@ -526,6 +528,8 @@ int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask);   //
 VkShaderModule vka_shader_vin_module(vka_shader *s, uint32_t umask, uint32_t smask);   // the base module with those float inputs as uvec4 / ivec4 (vka_spv_vin_retype), made once per masks   // the module of that variant (DMSH_VK_MOD_*), made on first use; VK_NULL_HANDLE = the entry has none   // the shader of key in library L (the game's, or the selftest's own); NULL = not there or refused
 VkShaderModule vka_shader_img_module(vka_shader *s, const vka_imgrt *rt);   // the compute module vka_shader_cs_module picks with the storage and sampled images of rt as integer images (vka_spv_img_retype), made once per rt
 int vka_shader_img_retyped(vka_shader *s, const vka_imgrt *rt);              // 1 when that module is a rewritten one (not the unretyped module of its chosen variant, base or shuffle_lds, it falls back to)
+VkShaderModule vka_shader_tex_module(vka_shader *s, int variant, uint32_t fu, uint32_t fsm, uint32_t vu, uint32_t vs, int gs_fx, uint64_t tex_u, uint64_t tex_s, int slot);
+int vka_shader_tex_retyped(vka_shader *s, int variant, uint32_t fu, uint32_t fsm, uint32_t vu, uint32_t vs, int gs_fx, uint64_t tex_u, uint64_t tex_s, int slot);
 int vka_shlib_check_all(const vka_shlib *L);   // every module and compute pipeline of L made (DM_VK_SHLIB_CHECK=1): the failures
 int vka_static(VkDeviceSize n, VkDeviceSize align, vka_span *out);   // host-visible memory for the process's life (c1 bytes, the support and zero buffers)
 

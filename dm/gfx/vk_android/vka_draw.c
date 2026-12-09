@@ -562,7 +562,8 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
     if (srk && layers == 1 && R.samples == 1 && (sri.imageView = vka_vrs_view(d, g_cb, w, h))) ri.pNext = &sri;
     vk.vkCmdBeginRendering(g_cb, &ri);
     if (vka_gp_active) vka_gp_pass_begun(g_cb);   // (DM_VK_GPUPROF_DRAWS: the pass's draws timed one by one)
-    R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
+    R.on = 1; vka_n_rp++; g_pd[0].n = 0;   // strict Adreno safety: invalidate push descriptor memo on render-pass change
+    if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     else if (VKA_ENV("DM_VK_DS_PASS", 1)) ds_forget();   // the depth / stencil state set again in each pass (ds_forget)
     for (int k = 0; k < nlate; k++) { VkClearAttachment c = {late[k]->asp, late[k]->ci >= 0 ? (uint32_t)late[k]->ci : 0, late[k]->in}; VkClearRect cr = {late[k]->rc, 0, layers}; vk.vkCmdClearAttachments(g_cb, 1, &c, 1, &cr); }
     PC.n = 0;
@@ -1332,6 +1333,7 @@ static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
 // are the same word for word skips its push (DM_VK_PUSH_DEDUP=0: every draw pushes). Pushed descriptors stay bound across draws and pipeline binds while the layout stays
 // the same (Vulkan's pipeline layout compatibility); a new command buffer or a set bound in their place forgets them (vka_dyn_invalidate, bind_sets)
 static struct { uint64_t *w; size_t n, cap; } g_pd[2];
+static VkPipeline g_cpipe;
 static uint64_t g_pd_skip, g_pd_push, g_pd_skip_all, g_pd_push_all, g_pd_delta_w, g_pd_delta_all;
 // The replay statistics' line: driver segments bound again (DM_VK_DRV_MEMO) and pushes skipped (DM_VK_PUSH_DEDUP) since the last line
 void vka_drv_memo_stats(char *b, size_t n) {
@@ -1530,7 +1532,8 @@ static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
         if (g_wk.n[st] < 0) return BH_WALK;
         if (g_wk.pool[st]) return BH_POOL;
         const vka_res *r = g_wk.r[st];
-        for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && vka_tex_id_in_pass(r[i].tid)) return BH_TEX;
+        int exact = VKA_ENV("DM_VK_RP_EXACT_ALIAS", 1);
+        for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && (exact ? vka_tex_id_in_pass_exact(r[i].tid) : vka_tex_id_in_pass(r[i].tid))) return BH_TEX;
     }
     return BH_NONE;
 }
@@ -1644,7 +1647,7 @@ static void ib_bind(VkBuffer b, VkDeviceSize o, VkIndexType t) {
     if (IB.valid && g_vb_filter && IB.b == b && IB.o == o && IB.t == t) return;
     vk.vkCmdBindIndexBuffer(g_cb, b, o, t); IB.valid = 1; IB.b = b; IB.o = o; IB.t = t;
 }
-void vka_dyn_invalidate(void) { DY.valid = 0; DY.sop_valid = 0; DY.db_valid = 0; VB.valid = 0; IB.valid = 0; g_pd[0].n = g_pd[1].n = 0; }
+void vka_dyn_invalidate(void) { DY.valid = 0; DY.sop_valid = 0; DY.db_valid = 0; VB.valid = 0; IB.valid = 0; g_pd[0].n = g_pd[1].n = 0; g_cpipe = VK_NULL_HANDLE; }
 // Qualcomm's driver (512.676.53, Adreno 740) does not carry the depth / stencil dynamic state into a new render pass (Peanuts Native f72ab3fb, MIT): a pass whose draws set
 // none of it, because it equals what the pass before left, draws as if with other depth state (Pokémon: Let's Go's lab pass after its shadow pass, both depth test, write,
 // LESS: every lit pixel 0), while Vulkan keeps dynamic state for the life of the command buffer and Turnip draws it right. Setting any one of them in the pass restores the
@@ -1739,7 +1742,7 @@ void vka_mdx_batch(const uint64_t *inds, int n) {
         if (!mesh_ind_one(inds[k], maxg, &s, gpu)) continue;
         g_mdx[g_mdx_n].ind = inds[k]; g_mdx[g_mdx_n++].s = s; g_mdx_copies++; any = 1;
     }
-    if (gpu) g_pd[1].n = 0;   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
+    if (gpu) { g_pd[1].n = 0; g_cpipe = VK_NULL_HANDLE; }   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
     if (any) {
         vka_barrier(g_cb);
         g_mdx_batches++;
@@ -1755,7 +1758,7 @@ static int mesh_ind_args(uint64_t ind, uint32_t maxg, vka_span *out) {
     int gpu = mesh_count_ready();
     if (gpu) vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mc_pipe);
     int ok = mesh_ind_one(ind, maxg, out, gpu);
-    if (gpu) g_pd[1].n = 0;   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
+    if (gpu) { g_pd[1].n = 0; g_cpipe = VK_NULL_HANDLE; }   // (the count compute pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
     if (!ok) return 0;
     if (g_mdx_n < MDX_MAX) { g_mdx[g_mdx_n].ind = ind; g_mdx[g_mdx_n++].s = *out; }
     if (!(n & (n - 1)) && __builtin_ctzll(n) % 4 == 0) VLOG("indirect mesh draws: %llu single conversions so far, %llu of them ended an open pass for their count", (unsigned long long)n, (unsigned long long)nsplit);
@@ -1834,7 +1837,7 @@ static int qdx_convert(const uint64_t *inds, int n) {
         vk.vkCmdDispatch(g_cb, 1, 1, 1);
         g_qdx[g_qdx_n].ind = ix[k]; g_qdx[g_qdx_n++].s = sp[k]; g_qdx_copies++;
     }
-    g_pd[1].n = 0;   // (the conversion pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
+    g_pd[1].n = 0; g_cpipe = VK_NULL_HANDLE;   // (the conversion pushed its own set 0: the draws' last compute push is gone, push_same "PUSH_DELTA")
     VkMemoryBarrier m2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
     vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &m2, 0, NULL, 0, NULL);
     return nv;
@@ -2180,6 +2183,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     if (!p) SKIPQ();
     if (!DY.valid || !g_dyn_filter || DY.pipe != p) {
         vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); DY.pipe = p; VB.vin_stale = 1;
+        g_pd[0].n = 0;   // strict Adreno safety: invalidate push descriptor memo on pipeline bind
         if (!k.ncolor) g_nc_bound = 1;   // (blend_dyn: Turnip takes such a pipeline's colour blend state as its own)
     }
     if (vka_nan_on()) vka_nan_draw(mesh ? sh[7]->key : sh[0]->key, fs ? fs->key : 0);
@@ -2558,6 +2562,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     c0_at c0 = {0};
     g_rt5 = rt.b[0] ? &rt : NULL;
     tbuf_imgs(5, 0);   // buffer textures read through image bindings: their copies, before set 0 names them (vka_tbuf.c; no pass is open)
+    if (p != g_cpipe) g_pd[1].n = 0;   // strict Adreno safety: invalidate compute push memo on pipeline bind
     int bound_ = bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0);
     g_rt5 = NULL;
     if (!bound_) SKIPQ();
@@ -2593,6 +2598,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         static _Atomic int big; if (atomic_fetch_add(&big, 1) < 16) VRED("a direct dispatch of %dx%dx%d workgroups: %016llx, frame %llu", dp->x, dp->y, dp->z, (unsigned long long)sh[5]->key, (unsigned long long)vka_frame());
     }   // DM_VK_CRUMBS=2 (vka_exec.c "GPU breadcrumbs"): the GPU got to this dispatch
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    g_cpipe = p;
     cs_ring_put(sh[5]->key, dp->x > 0 ? (uint32_t)dp->x : 0, dp->y > 0 ? (uint32_t)dp->y : 0, dp->z > 0 ? (uint32_t)dp->z : 0, dp->ind != 0);
     if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
